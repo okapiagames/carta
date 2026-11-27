@@ -721,7 +721,20 @@ async function callHaikuBatch(prompt, apiKey) {
       messages: [{ role: 'user', content: prompt }],
     }),
   });
+  // Surface the API's own error instead of crashing on data.content[0] — a bad key,
+  // exhausted credit, or retired model used to be swallowed by generateDailyBatch's
+  // retry loop, which then burned the Worker's subrequest budget on Wikipedia refetches
+  // and reported a misleading "Could not source a Wikipedia article" error instead.
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    const err = new Error(`Anthropic API ${res.status}: ${body.slice(0, 300)}`);
+    // 4xx other than 429 (bad key, no credit, unknown model, bad request) won't fix
+    // itself on retry; 429/5xx/529 are transient and worth retrying.
+    err.fatal = res.status >= 400 && res.status < 500 && res.status !== 429;
+    throw err;
+  }
   const data = await res.json();
+  if (!data.content?.[0]?.text) throw new Error(`Anthropic API returned no text content (stop_reason: ${data.stop_reason})`);
   const raw = data.content[0].text.replace(/```json|```/g, '').trim();
   const parsed = JSON.parse(raw);
   if (!Array.isArray(parsed)) throw new Error('Expected a JSON array of questions');
@@ -782,6 +795,8 @@ async function generateDailyBatch(env, date, site) {
       return { questions: shipped, thread };
     } catch (e) {
       lastError = e;
+      console.warn(`generateDailyBatch[${site}]: attempt ${attempt + 1}/${MAX_ATTEMPTS} failed: ${e.message}`);
+      if (e.fatal) throw new Error(`Question generation aborted on attempt ${attempt + 1}: ${e.message}`);
     }
   }
   throw new Error(`Question generation failed after ${MAX_ATTEMPTS} attempts: ${lastError?.message}`);
