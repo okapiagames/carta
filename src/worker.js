@@ -444,7 +444,7 @@ const EXAMPLE_QUESTIONS = [
 export {
   PERSONA, HISTORY_RULES, GEOGRAPHY_RULES, QUESTION_CRAFT_RULES, ANSWER_OPTION_RULES,
   EXPLANATION_RULES, ACCURACY_RULES, CONTENT_TONE_RULES, ACCESSIBLE_DIFFICULTY,
-  CHALLENGING_DIFFICULTY, TOPIC_SLOTS, CATEGORY_POOL, pickGeoWalkArticle, pickHistoryWalkArticle,
+  CHALLENGING_DIFFICULTY, TOPIC_SLOTS, CATEGORY_POOL, pickGeoWalkArticle, pickHistoryWalkArticle, pickArticlesForSlots, resetWalkBudget,
 };
 
 // The India edition's "day" rolls over at IST midnight, not UTC midnight — IST is
@@ -623,7 +623,7 @@ const GEO_SUBHUB = /^(List of )?(Geography|Rivers|Lakes|Mountains|Mountain range
 // Never the article itself: index/list/meta pages, sub-hubs, and the generic concepts
 // every outline links ("Capital city", "Northern Hemisphere", "Member states of NATO"),
 // and events (elections, battles, wars) that sub-hub pages link but aren't geography.
-const GEO_LINK_EXCLUDE = /^(Outline|Outlines|Glossary|Lists?|Index|Timeline|Bibliography) of\b|^List of\b|listings in\b|^Endemic |^Demographics? of\b|^Administrative divisions of\b|^Subdivisions of\b|\(disambiguation\)|^\d{1,4}s?( BC| AD| BCE| CE)?$|^(January|February|March|April|May|June|July|August|September|October|November|December)\b|^ISO \d|^UTC|Time zone|Coordinated Universal Time|^Geographic coordinate system$|^(Northern|Southern|Eastern|Western) Hemisphere$|^\d{3,4}\b|\b(elections?|referendums?|battles?|sieges?|wars?|treaty|massacre|coups?|uprising|revolution|protests|riots|campaign|assassination)\b|^(Capital city|Capital \(political\)|Nation state|Sovereign state|Landlocked country|Country|Island country|City-state|Unitary state|Federation|Member states? of\b.*)$/i;
+const GEO_LINK_EXCLUDE = /^(Outline|Outlines|Glossary|Lists?|Index|Timeline|Bibliography) of\b|^List of\b|listings in\b|^Endemic |^Demographics? of\b|^(Economy|Politics|Culture|Tourism|Transport|Education|Sport) (of|in)\b|^Administrative divisions of\b|^Subdivisions of\b|\(disambiguation\)|^\d{1,4}s?( BC| AD| BCE| CE)?$|^(January|February|March|April|May|June|July|August|September|October|November|December)\b|^ISO \d|^UTC|Time zone|Coordinated Universal Time|^Geographic coordinate system$|^(Northern|Southern|Eastern|Western) Hemisphere$|^\d{3,4}\b|\b(elections?|referendums?|battles?|sieges?|wars?|treaty|massacre|coups?|uprising|revolution|protests|riots|campaign|assassination)\b|^(Capital city|Capital \(political\)|Nation state|Sovereign state|Landlocked country|Country|Island country|City-state|Unitary state|Federation|Member states? of\b.*)$/i;
 // Everything from the first of these onward is navboxes/references, not body text.
 const GEO_BODY_END_MARKERS = ['class="navbox', 'id="See_also"', 'id="References"', 'id="Notes"', 'id="External_links"', 'id="Further_reading"'];
 
@@ -708,8 +708,11 @@ function parseGeoHubs(html) {
 //   mode 'sections' — [[heading, links[]], …] for each top-level (h2) section of an
 //                    article, minus back-matter (See also, References, …). Used for
 //                    "History of <country>", whose h2 sections are its eras.
+//   mode 'histsub' — same shape, but the h3 subsections of a place article's own
+//                    "History" h2 — for Carta.In states whose "History of X" is only a
+//                    redirect back to the state article.
 function fetchBodyLinks(env, page, mode) {
-  const kvKey = `geolinks:${mode === 'index' ? 'hubs:' : mode === 'sections' ? 'sections:' : ''}${page.replace(/\s+/g, '_')}`;
+  const kvKey = `geolinks:${mode === 'index' ? 'hubs:' : mode === 'sections' ? 'sections:' : mode === 'histsub' ? 'histsub:' : ''}${page.replace(/\s+/g, '_')}`;
   if (geoLinkMemo.has(kvKey)) return geoLinkMemo.get(kvKey);
   if (geoLinkMemo.size > 200) geoLinkMemo.clear();
   const p = (async () => {
@@ -717,6 +720,8 @@ function fetchBodyLinks(env, page, mode) {
     if (cached) return cached;
     try {
       const url = `https://en.wikipedia.org/w/api.php?action=parse&page=${encodeURIComponent(page)}&prop=text&redirects=1&format=json&formatversion=2`;
+      if (walkFetches >= WALK_FETCH_BUDGET) return [];
+      walkFetches++;
       const res = await fetch(url, { headers: { 'User-Agent': WIKI_UA } });
       if (!res.ok) return [];
       let html = (await res.json()).parse?.text || '';
@@ -733,10 +738,20 @@ function fetchBodyLinks(env, page, mode) {
       } else if (mode === 'outline') {
         picked = sectionsWhere(/<h2[^>]*\sid="([^"]+)"/, id => /^Geography/i.test(id)).map(h => h.split('<h2')[0]);
       }
+      const linksIn = h => [...new Set([...h.matchAll(/href="\/wiki\/([^"#?:]+)/g)].map(m => {
+        try { return decodeURIComponent(m[1]).replace(/_/g, ' '); } catch { return null; }
+      }).filter(Boolean))];
+      if (mode === 'histsub') {
+        const hist = (sectionsWhere(/<h2[^>]*\sid="([^"]+)"/, id => /^History/i.test(id))[0] || '').split('<h2')[0];
+        const parts = hist.split(/<h3[^>]*\sid="([^"]+)"/);
+        const out = parts.length > 1
+          ? Array.from({ length: (parts.length - 1) / 2 }, (_, k) => [parts[2 * k + 1].replace(/_/g, ' '), linksIn(parts[2 * k + 2])])
+          : [['History', linksIn(hist)]];
+        const kept = out.filter(([, links]) => links.length >= 3);
+        if (kept.length) await env.TRIVIA_KV.put(kvKey, JSON.stringify(kept), { expirationTtl: 7 * 86400 });
+        return kept;
+      }
       if (mode === 'sections') {
-        const linksIn = h => [...new Set([...h.matchAll(/href="\/wiki\/([^"#?:]+)/g)].map(m => {
-          try { return decodeURIComponent(m[1]).replace(/_/g, ' '); } catch { return null; }
-        }).filter(Boolean))];
         const secs = sectionsWhere(/<h2[^>]*\sid="([^"]+)"/, () => true);
         const ids = [...html.matchAll(/<h2[^>]*\sid="([^"]+)"/g)].map(m => m[1].replace(/_/g, ' '));
         const out = ids.map((id, i) => [id, linksIn((secs[i] || '').split('<h2')[0])])
@@ -780,6 +795,8 @@ function fetchBodyLinks(env, page, mode) {
 async function fetchCandidateInfo(titles) {
   try {
     const url = `https://en.wikipedia.org/w/api.php?action=query&prop=pageviews|pageprops|extracts|categories&pvipdays=30&ppprop=disambiguation&clcategories=${encodeURIComponent('Category:Featured articles|Category:Good articles')}&cllimit=max&exintro=1&explaintext=1&exlimit=20&redirects=1&format=json&formatversion=2&titles=${encodeURIComponent(titles.slice(0, 20).join('|'))}`;
+    if (walkFetches >= WALK_FETCH_BUDGET) return null;
+    walkFetches++;
     const res = await fetch(url, { headers: { 'User-Agent': WIKI_UA } });
     if (!res.ok) return null;
     const pages = (await res.json()).query?.pages || [];
@@ -799,11 +816,68 @@ async function fetchCandidateInfo(titles) {
 
 const pickRandom = arr => arr[Math.floor(Math.random() * arr.length)];
 
-async function pickGeoWalkArticle(env, usedTopics, usedInBatch, accessible) {
+// An intro with its parentheticals removed — pronunciations like "[ki.ɡɑ.ɫi]" and
+// "(UK: …; US: …)" carry dots that would end the "first sentence" the intro
+// regexes below look at.
+const introHead = text => text.replace(/\([^()]*\)/g, '').replace(/\([^()]*\)/g, '').replace(/\[[^\]]*\]/g, '');
+
+// Wikipedia fetches the walks have made for this day's batch (reset once per
+// generateDailyBatch, so a retry doesn't get a fresh allowance). Workers cap
+// subrequests per invocation (50 on the free plan) and a batch also needs Anthropic
+// plus ~1-3 fetches per CATEGORY_POOL fallback, so the walks get at most 28 —
+// enforced at the fetch itself, since 10 slots walk concurrently. Past it, the walk
+// returns null and the slot falls back to CATEGORY_POOL. Measured Nov 2026 with a
+// cold KV: a full 10-slot batch made 32-40 fetches in total.
+const WALK_FETCH_BUDGET = 28;
+let walkFetches = 0;
+function resetWalkBudget() { walkFetches = 0; }
+
+// ── Carta.In: the same walks, over the subcontinent ─────────────────────────
+// Picking a *country* uniformly would give India 1/7 of an India-branded edition, so
+// Carta.In's unit is one level down: every Indian state/UT counts 1, and each
+// neighbour counts its number of provinces/divisions (Pakistan 4 provinces + GB + AJK,
+// Bangladesh 8 divisions, Nepal 7 provinces, Sri Lanka 9 provinces; Bhutan and the
+// Maldives 1). Shares come out India ~53%, Sri Lanka ~13%, Bangladesh ~12%, Nepal
+// ~10%, Pakistan ~9% — so no state or country dominates, the way the global walk keeps
+// the US from dominating. The weights are an editorial choice like CATEGORY_POOL's.
+// The walks themselves are the global ones: Outline of <unit> → geography sub-hub →
+// article, and History of <unit> → era → article. CATEGORY_POOL's South Asia block
+// stays the fallback.
+const IN_WALK_UNITS = [
+  ...['Andhra Pradesh', 'Arunachal Pradesh', 'Assam', 'Bihar', 'Chhattisgarh', 'Goa', 'Gujarat', 'Haryana',
+    'Himachal Pradesh', 'Jharkhand', 'Karnataka', 'Kerala', 'Madhya Pradesh', 'Maharashtra', 'Manipur',
+    'Meghalaya', 'Mizoram', 'Nagaland', 'Odisha', 'Punjab, India', 'Rajasthan', 'Sikkim', 'Tamil Nadu',
+    'Telangana', 'Tripura', 'Uttar Pradesh', 'Uttarakhand', 'West Bengal', 'Andaman and Nicobar Islands',
+    'Chandigarh', 'Dadra and Nagar Haveli and Daman and Diu', 'Delhi', 'Jammu and Kashmir', 'Ladakh',
+    'Lakshadweep', 'Puducherry'].map(u => [u, 1]),
+  ['Pakistan', 6], ['Bangladesh', 8], ['Nepal', 7], ['Sri Lanka', 9], ['Bhutan', 1], ['the Maldives', 1],
+];
+// No "Outline of X" page (checked Nov 2026): walk the Geography section of X's own article.
+const IN_NO_OUTLINE = new Set(['Andaman and Nicobar Islands', 'Chandigarh', 'Dadra and Nagar Haveli and Daman and Diu', 'Delhi', 'Lakshadweep', 'Puducherry']);
+// "History of X" just redirects to X: use the h3 eras inside X's own History section.
+const IN_NO_HISTORY_PAGE = new Set(['Arunachal Pradesh', 'Chandigarh', 'Chhattisgarh', 'Dadra and Nagar Haveli and Daman and Diu', 'Lakshadweep', 'Meghalaya', 'Nagaland', 'Punjab, India']);
+
+// Must actually be a geographic thing — state articles' bodies (walked when a sub-hub
+// redirects back to the state) also link governments, peoples and events.
+const IN_GEO_INTRO = /^[^.]{0,250}?\b(is|are|was|were)\s+(a|an|the|one of the)\s+((?!(?:in|of|the|that|which|and|on|at|by|from)\b)[\w-]+\s+){0,3}(rivers?|tributary|distributary|lakes?|tal|mountains?|hills?|hill station|range|plateau|valley|forests?|national park|park|sanctuary|reserve|biosphere|islands?|archipelago|atolls?|beach|bay|gulf|waterfalls?|falls|delta|desert|glacier|pass|peaks?|summit|wetlands?|lagoon|basin|coast|coastline|reservoir|dam|barrage|canal|estuary|caves?|ridge|strait|sea|ocean|ecoregion|plains?|massif|stretch|area|site|city|town|village|municipality|metropolis|megacity|capital|port|harbour|district|tehsil|subdivision|landform|watershed|confluence|spring)\b/i;
+const IN_DIVISION_INTRO = /^[^.]{0,200}?\b(is|was)\s+(a|an|the)\s+((?!(?:in|of|the|that|which|and|on|at|by|from)\b)[\w-]+\s+){0,3}(province|division|state|union territory|region|territory)\b/i;
+const IN_SETTLEMENT_INTRO = /^[^.]{0,200}?\b(is|was)\s+(a|an|the)\s+((?!(?:in|of|the|that|which|and|on|at|by|from)\b)[\w-]+\s+){0,3}(city|town|village|municipality|metropolis|megacity|capital|suburb|neighbourhood|cantonment|district)\b/i;
+
+// State-level features get less traffic than country-level ones (Nilgiri Mountains
+// ~95 views/day), so Carta.In's accessible bar is half the global one.
+const IN_FAME_MIN_VIEWS_30D = 100 * 30;
+
+function pickInUnit() {
+  let r = Math.random() * IN_WALK_UNITS.reduce((s, [, w]) => s + w, 0);
+  for (const [u, w] of IN_WALK_UNITS) if ((r -= w) < 0) return u;
+  return IN_WALK_UNITS[0][0];
+}
+
+async function pickGeoWalkArticle(env, usedTopics, usedInBatch, accessible, site = 'global') {
   const pairs = (await fetchBodyLinks(env, GEO_INDEX_PAGE, 'index'))
     .map(([name, group]) => [`Outline of ${name}`, group])
     .filter(([hub]) => !GEO_NON_PLACE_HUBS.has(hub));
-  if (!pairs.length) return null;
+  if (!pairs.length && site !== 'in') return null;
   const hubs = pairs.map(([hub]) => hub);
   // Weight by country: pick a country uniformly, then one of its hubs uniformly, so the
   // US's 57 hubs together get the same share as Tuvalu's one.
@@ -818,11 +892,18 @@ async function pickGeoWalkArticle(env, usedTopics, usedInBatch, accessible) {
   // walk lands on features *within* the place — rivers, ranges, parks — instead of the
   // same ~400 country/state/city articles over and over.
   const hubPlaces = new Set(hubs.map(t => t.slice('Outline of '.length).replace(/^the /i, '').toLowerCase()));
+  if (site === 'in') for (const [u] of IN_WALK_UNITS) hubPlaces.add(u.replace(/^the /i, '').toLowerCase());
   const isUsed = t => usedTopics.has(t.toLowerCase()) || usedInBatch.has(t.toLowerCase());
+  const pickHub = () => {
+    if (site !== 'in') return pickRandom(pickRandom(groups));
+    const unit = pickInUnit();
+    // 'outline' mode keeps only Geography* h2 sections, which works on a state article too.
+    return IN_NO_OUTLINE.has(unit) ? unit : `Outline of ${unit}`;
+  };
 
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const hub = pickRandom(pickRandom(groups));
-    const self = hub.slice('Outline of '.length);
+  for (let attempt = 0; attempt < 2 && walkFetches < WALK_FETCH_BUDGET; attempt++) {
+    const hub = pickHub();
+    const self = hub.replace(/^Outline of /, '');
     const place = self.replace(/^the /i, '');
     const placeWords = placeKeywords(place);
     const path = [hub];
@@ -837,7 +918,7 @@ async function pickGeoWalkArticle(env, usedTopics, usedInBatch, accessible) {
       const subLeaves = (await fetchBodyLinks(env, sub, 'article')).filter(isGeoLeaf);
       if (subLeaves.length >= 3) { pool = subLeaves; path.push(sub); }
     }
-    pool = pool.filter(t => t !== self && !hubPlaces.has(t.toLowerCase()) && !isUsed(t));
+    pool = pool.filter(t => t !== self && t !== hub && !hubPlaces.has(t.toLowerCase()) && !isUsed(t));
     if (!pool.length) continue;
 
     // Titles naming the place are likelier to be about it; fill the rest randomly.
@@ -856,7 +937,7 @@ async function pickGeoWalkArticle(env, usedTopics, usedInBatch, accessible) {
       // Outlines also link boilerplate every country shares ("Head of government");
       // the article has to actually name the hub's place.
       mentionsPlace(`${p.title} ${p.extract}`, placeWords) &&
-      (!accessible || p.views >= GEO_FAME_MIN_VIEWS_30D));
+      (!accessible || p.views >= (site === 'in' ? IN_FAME_MIN_VIEWS_30D : GEO_FAME_MIN_VIEWS_30D)));
     if (!ok.length) continue;
 
     // Prefer Featured/Good articles when the hub offers any (reviewed for accuracy and
@@ -864,8 +945,18 @@ async function pickGeoWalkArticle(env, usedTopics, usedInBatch, accessible) {
     // is only ~1,570 articles and ~65% US/UK (sampled Nov 2026), so requiring it would
     // undo the walk's global spread. Accessible: among the best-known, at random (so a
     // hub isn't always the same pick). Challenging: anything that passed.
-    const reviewed = ok.filter(p => p.quality);
-    const pickFrom = reviewed.length ? reviewed : ok;
+    // Carta.In: South Asian outlines' geography sections are mostly city/province links,
+    // so ~2/3 of the time prefer anything that isn't a settlement (rivers, hills, parks),
+    // and never land on a province/division — those are the walk's own units.
+    let ok2 = ok;
+    if (site === 'in') {
+      ok2 = ok.filter(p => IN_GEO_INTRO.test(introHead(p.extract)) && !IN_DIVISION_INTRO.test(introHead(p.extract)));
+      const natural = ok2.filter(p => !IN_SETTLEMENT_INTRO.test(introHead(p.extract)));
+      if (natural.length && Math.random() < 0.67) ok2 = natural;
+      if (!ok2.length) continue;
+    }
+    const reviewed = ok2.filter(p => p.quality);
+    const pickFrom = reviewed.length ? reviewed : ok2;
     const choice = accessible
       ? pickRandom([...pickFrom].sort((a, b) => b.views - a.views).slice(0, 6))
       : pickRandom(pickFrom);
@@ -886,29 +977,36 @@ async function pickGeoWalkArticle(env, usedTopics, usedInBatch, accessible) {
 // 247 country groups the geography walk uses, then an era (h2 section) of that
 // country's history uniformly, then an article linked from it — even across both
 // place and time. CATEGORY_POOL remains the fallback.
-const HISTORY_BACKMATTER = /^(See also|References|Notes|Citations|Sources|Primary sources|Secondary sources|Bibliography|Further reading|External links|Historiography|Footnotes|Works cited|Explanatory notes|Gallery|Demographics|Demography|Population|Overview|Etymology)$/i;
+const HISTORY_BACKMATTER = /^(See also|References|Notes|Citations|Sources|Primary sources|Secondary sources|Bibliography|Further reading|External links|Historiography|Footnotes|Works cited|Explanatory notes|Gallery|Demographics|Demography|Population|Overview|Etymology|Notable people|Notable residents|People|Politics|Politics and government|Government|Economy|Culture|Sports?|Tourism|Transport|Education)$/i;
 // Never the article: lists/timelines/dates, and generic concepts era sections link
 // ("Monarchy", "Colonialism") that don't name the country — the place check below
 // also catches most of those.
 const HIST_LINK_EXCLUDE = /^(Outline|Glossary|Lists?|Index|Timeline|Bibliography|Historiography) of\b|^List of\b|^Timeline\b|\(disambiguation\)|^\d{1,4}s?( BC| AD| BCE| CE)?$|^\d{1,2}(st|nd|rd|th) century( BC| BCE)?$|^(January|February|March|April|May|June|July|August|September|October|November|December)\b|^ISO \d|^Demographics? of\b|^Geography of\b|^Economy of\b|^Politics of\b|^Culture of\b/i;
 
+// Era sections link the cities/provinces where things happened ("Sindh", "Srinagar",
+// "Ahmedabad"); those make geography questions, not history ones. Reject an article
+// whose intro opens by defining a present-day place or a generic division type.
+const HIST_PLACE_INTRO = /^[^.]{0,200}?\b(is|are)\s+(a|an|the)\s+((?!(?:in|of|the|that|which|and|on|at|by|from)\b)[\w-]+\s+){0,3}(city|town|village|province|district|state|region|union territory|territory|division|capital|municipality|metropolis|megacity|suburb|neighbourhood|neighborhood|port|island|archipelago|river|lake|mountain|country)\b/i;
+
 function isHistLeaf(title) {
   return !EXCLUDED_TITLE_PREFIXES.some(p => title.startsWith(p)) && !HIST_LINK_EXCLUDE.test(title);
 }
 
-async function pickHistoryWalkArticle(env, usedTopics, usedInBatch, accessible) {
+async function pickHistoryWalkArticle(env, usedTopics, usedInBatch, accessible, site = 'global') {
   const pairs = await fetchBodyLinks(env, GEO_INDEX_PAGE, 'index');
-  if (!pairs.length) return null;
+  if (!pairs.length && site !== 'in') return null;
   const countries = [...new Set(pairs.map(([, group]) => group))].filter(g => !GEO_REGION_HUBS.has(g));
   const hubPlaces = new Set(pairs.map(([name]) => name.replace(/^the /i, '').toLowerCase()));
+  if (site === 'in') for (const [u] of IN_WALK_UNITS) hubPlaces.add(u.replace(/^the /i, '').toLowerCase());
   const isUsed = t => usedTopics.has(t.toLowerCase()) || usedInBatch.has(t.toLowerCase());
 
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const country = pickRandom(countries);
+  for (let attempt = 0; attempt < 2 && walkFetches < WALK_FETCH_BUDGET; attempt++) {
+    const country = site === 'in' ? pickInUnit() : pickRandom(countries);
     const place = country.replace(/^the /i, '');
     const placeWords = placeKeywords(place);
-    const hub = `History of ${country}`;
-    const eras = await fetchBodyLinks(env, hub, 'sections');
+    const ownSection = site === 'in' && IN_NO_HISTORY_PAGE.has(country);
+    const hub = ownSection ? country : `History of ${country}`;
+    const eras = await fetchBodyLinks(env, hub, ownSection ? 'histsub' : 'sections');
     if (!eras.length) continue;
     const [era, eraLinks] = pickRandom(eras);
 
@@ -923,9 +1021,10 @@ async function pickHistoryWalkArticle(env, usedTopics, usedInBatch, accessible) 
       p.extract.length >= 150 &&
       isHistLeaf(p.title) &&                       // re-check after redirects
       !hubPlaces.has(p.title.toLowerCase()) &&
+      !HIST_PLACE_INTRO.test(introHead(p.extract)) &&
       !isUsed(p.title) &&
       mentionsPlace(`${p.title} ${p.extract}`, placeWords) &&
-      (!accessible || p.views >= GEO_FAME_MIN_VIEWS_30D));
+      (!accessible || p.views >= (site === 'in' ? IN_FAME_MIN_VIEWS_30D : GEO_FAME_MIN_VIEWS_30D)));
     if (!ok.length) continue;
 
     const reviewed = ok.filter(p => p.quality);     // prefer Featured/Good, never require
@@ -949,14 +1048,18 @@ async function pickHistoryWalkArticle(env, usedTopics, usedInBatch, accessible) 
 async function pickArticleForSlot(env, type, usedTopics, usedInBatch, preferBroad = false, allowedRegions = null) {
   // Global geography walks Wikipedia's Geography contents page; CATEGORY_POOL below
   // is the fallback if the walk can't land an article (rate-limited, empty hub, …).
-  if (type === 'Geography' && !allowedRegions) {
-    const walked = await pickGeoWalkArticle(env, usedTopics, usedInBatch, preferBroad);
+  // Carta.In (allowedRegions = South Asia only) runs the same walks over its own units.
+  const walkSite = !allowedRegions ? 'global'
+    : (allowedRegions.length === 1 && allowedRegions[0] === 'South Asia') ? 'in' : null;
+  if (walkFetches >= WALK_FETCH_BUDGET && walkSite) console.warn(`pickArticleForSlot: walk fetch budget (${WALK_FETCH_BUDGET}) spent, using CATEGORY_POOL`);
+  if (type === 'Geography' && walkSite && walkFetches < WALK_FETCH_BUDGET) {
+    const walked = await pickGeoWalkArticle(env, usedTopics, usedInBatch, preferBroad, walkSite);
     if (walked) return walked;
     console.warn('pickArticleForSlot: geography walk failed, falling back to CATEGORY_POOL');
   }
   // Global history: country × era walk (see pickHistoryWalkArticle); same fallback.
-  if (type === 'History' && !allowedRegions) {
-    const walked = await pickHistoryWalkArticle(env, usedTopics, usedInBatch, preferBroad);
+  if (type === 'History' && walkSite && walkFetches < WALK_FETCH_BUDGET) {
+    const walked = await pickHistoryWalkArticle(env, usedTopics, usedInBatch, preferBroad, walkSite);
     if (walked) return walked;
     console.warn('pickArticleForSlot: history walk failed, falling back to CATEGORY_POOL');
   }
@@ -1125,6 +1228,7 @@ async function generateDailyBatch(env, date, site) {
   const thread = pickDailyThread(date);
   const usedTopics = await getUsedTopics(env, site);
   const allowedRegions = SITE_REGIONS[site];
+  resetWalkBudget();
 
   let lastError;
   const MAX_ATTEMPTS = 15;
