@@ -1,6 +1,6 @@
 # Carta · Daily Atlas Trivia
 
-A free daily trivia game by [Okapia Games](https://okapiagames.com). Ten questions every day — history, geography, general knowledge. Everyone gets the same questions. Scores are comparable.
+A free daily trivia game by [Okapia Games](https://okapiagames.com). Pick a subject — History or Geography — and answer five questions. Play one or both each day. Everyone gets the same questions. Scores are comparable.
 
 **Play at [carta.okapiagames.com](https://carta.okapiagames.com)**
 
@@ -8,7 +8,9 @@ A free daily trivia game by [Okapia Games](https://okapiagames.com). Ten questio
 
 ## How it works
 
-- Ten questions are generated each day at midnight UTC via the Anthropic API (Claude), grounded in Wikipedia
+- Ten questions (five History, five Geography) are generated each day at midnight UTC via the Anthropic API (Claude), grounded in Wikipedia
+- Players choose a subject and answer that subject's five; each subject has its own leaderboard, and playing either keeps your streak
+- Articles are found by a random daily walk through Wikipedia's geography index, picking a country uniformly first so no region dominates; History walks a random era of that country's history
 - Questions are cached so every player gets the same set
 - Personal progress (scores, streaks, category performance) is stored locally in your browser — nothing is sent to our servers unless you post to the leaderboard
 - Postcard sharing and challenge links are generated client-side

@@ -139,7 +139,7 @@ Questions are generated on first request and cached for the rest of the day.
 ### How scores work
 
 - Players enter their name and hit "Post Score"
-- Score stored in KV key `scores:YYYY-MM-DD` as a sorted JSON array
+- Score stored per subject in KV key `scores:History:YYYY-MM-DD` / `scores:Geography:YYYY-MM-DD` as a sorted JSON array (legacy `scores:YYYY-MM-DD` for pre-subject posts)
 - Top 20 shown on the leaderboard tab
 - Score records expire after 7 days
 

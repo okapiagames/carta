@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Carta · Okapia Games</title>
 <meta property="og:title" content="Carta · Okapia Games">
-<meta property="og:description" content="Ten questions. One world. A free daily game from Okapia Games.">
+<meta property="og:description" content="History or Geography — five questions a day. A free daily game from Okapia Games.">
 <meta property="og:image" content="https://carta.okapiagames.com/og.png">
 <meta property="og:url" content="https://carta.okapiagames.com/">
 <link rel="canonical" href="https://carta.okapiagames.com/">
@@ -14,7 +14,7 @@
   "@context": "https://schema.org",
   "@type": "WebApplication",
   "name": "Carta · Okapia Games",
-  "description": "Ten questions. One world. A free daily game from Okapia Games.",
+  "description": "History or Geography — five questions a day. A free daily game from Okapia Games.",
   "url": "https://carta.okapiagames.com/",
   "image": "https://carta.okapiagames.com/og.png",
   "applicationCategory": "GameApplication",
@@ -194,6 +194,23 @@ body{
 }
 .start-btn:hover{background:var(--gold-bright);transform:translateY(-2px);box-shadow:0 6px 28px rgba(var(--p-gold-rgb),0.4);}
 .already-msg{font-size:14px;color:var(--text-muted);margin-top:12px;}
+.mode-picker{display:grid;grid-template-columns:1fr 1fr;gap:12px;width:100%;max-width:440px;margin:4px auto 0;}
+.mode-btn{
+  display:flex;flex-direction:column;align-items:center;gap:4px;
+  background:var(--gold);color:var(--on-accent);border:none;border-radius:12px;
+  padding:18px 12px;cursor:pointer;font-family:var(--sans);transition:all 0.2s;
+  box-shadow:0 4px 20px rgba(var(--p-gold-rgb),0.3);min-height:44px;
+}
+.mode-btn:hover{background:var(--gold-bright);transform:translateY(-2px);box-shadow:0 6px 28px rgba(var(--p-gold-rgb),0.4);}
+.mode-btn .mode-icon{font-size:26px;line-height:1;}
+.mode-btn .mode-name{font-size:18px;font-weight:700;}
+.mode-btn .mode-status{font-size:12px;font-weight:600;opacity:0.85;}
+.mode-btn.played{background:var(--surface2);color:var(--text);border:1px solid var(--border-gold);box-shadow:none;}
+.mode-btn.played:hover{color:var(--gold);}
+@media(max-width:360px){.mode-picker{grid-template-columns:1fr;}}
+.lb-modes{display:flex;gap:6px;margin-bottom:16px;}
+.lb-mode{background:transparent;border:1px solid var(--border);color:var(--text-muted);border-radius:100px;padding:6px 14px;font-size:13px;font-weight:600;cursor:pointer;font-family:var(--sans);}
+.lb-mode.active{background:var(--accent-bg);border-color:var(--border-gold);color:var(--gold);}
 
 /* ── QUESTION ── */
 .q-num{font-size:14px;color:var(--text-dim);margin-bottom:8px;font-weight:600;}
@@ -398,14 +415,19 @@ body.lang-ja .explanation { font-family:'Noto Sans JP',sans-serif; line-height:1
 <div id="tab-play" style="width:100%;max-width:640px;">
 
   <div id="title-screen" class="card title-screen">
-    <div class="eyebrow">Daily · 10 Questions</div>
+    <div class="eyebrow">Daily · 5 Questions</div>
     <div class="title-main" id="title-main">Carta</div>
-    <div class="title-sub">Ten questions. One world.<br>Every day, everyone answers the same questions.</div>
-    <div class="topic-pills">
-      <span class="pill">🏛 History</span><span class="pill">🌍 Geography</span>
+    <div class="title-sub">Pick a subject. Five questions.<br>Every day, everyone answers the same questions.</div>
+    <div class="challenge-banner" id="challenge-banner"></div>
+    <!-- One daily 5-question game per subject; a player can play either or both. -->
+    <div class="mode-picker">
+      <button class="mode-btn" id="mode-btn-History" onclick="chooseMode('History')">
+        <span class="mode-icon">🏛</span><span class="mode-name">History</span><span class="mode-status"></span>
+      </button>
+      <button class="mode-btn" id="mode-btn-Geography" onclick="chooseMode('Geography')">
+        <span class="mode-icon">🌍</span><span class="mode-name">Geography</span><span class="mode-status"></span>
+      </button>
     </div>
-<div class="challenge-banner" id="challenge-banner"></div>
-    <button class="start-btn" id="start-btn" onclick="startQuiz()">Play Today</button>
     <div class="already-msg" id="already-msg"></div>
   </div>
 
@@ -426,6 +448,10 @@ body.lang-ja .explanation { font-family:'Noto Sans JP',sans-serif; line-height:1
     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:18px;">
       <div class="section-title" id="lb-title" style="margin:0;">Today's Players</div>
       <button class="lb-refresh" onclick="loadLeaderboard()">↻ Refresh</button>
+    </div>
+    <div class="lb-modes">
+      <button class="lb-mode" id="lb-mode-History" onclick="setLbMode('History')">🏛 History</button>
+      <button class="lb-mode" id="lb-mode-Geography" onclick="setLbMode('Geography')">🌍 Geography</button>
     </div>
     <div id="lb-content"><div class="lb-empty">Loading…</div></div>
   </div>
@@ -530,12 +556,13 @@ function todayStr() {
 const LANGS = {
   en: { code:'en', label:'EN', htmlLang:'en',
     play:'🎯 Play', today:'🏆 Today', progress:'📈 Progress', about:'✦ About',
-    tagline:'Ten questions. One world.',
+    tagline:'Pick a subject. Five questions.',
     sub:'Every day, everyone answers the same questions.',
-    eyebrow:'Daily · 10 Questions',
+    eyebrow:'Daily · 5 Questions',
     pillHistory:'🏛 History', pillGeo:'🌍 Geography',
     playBtn:'Play Today', playAgain:'Play Again',
-    alreadyPlayed:"You've played today — come back tomorrow or play again.",
+    alreadyPlayed:"You've played both subjects today — come back tomorrow.",
+    modeDone:(s,t)=>`✓ ${s}/${t} — view results`, playOther:name=>`Play ${name} →`,
     loading:'Generating today\'s questions from Wikipedia…',
     questionOf:(n,t)=>`Question ${n} of ${t}`,
     nextQ:'Next Question →', seeResults:'See Results →',
@@ -559,12 +586,13 @@ const LANGS = {
   },
   ta: { code:'ta', label:'தமிழ்', htmlLang:'ta',
     play:'🎯 விளையாடு', today:'🏆 இன்று', progress:'📈 முன்னேற்றம்', about:'✦ பற்றி',
-    tagline:'பத்து கேள்விகள். ஒரு உலகம்.',
+    tagline:'ஒரு பாடத்தைத் தேர்ந்தெடுங்கள். ஐந்து கேள்விகள்.',
     sub:'ஒவ்வொரு நாளும், அனைவரும் ஒரே கேள்விகளுக்கு பதில் அளிக்கிறார்கள்.',
-    eyebrow:'தினசரி · 10 கேள்விகள்',
+    eyebrow:'தினசரி · 5 கேள்விகள்',
     pillHistory:'🏛 வரலாறு', pillGeo:'🌍 புவியியல்',
     playBtn:'இன்று விளையாடு', playAgain:'மீண்டும் விளையாடு',
-    alreadyPlayed:'நீங்கள் இன்று விளையாடிவிட்டீர்கள் — நாளை திரும்பி வாருங்கள்.',
+    alreadyPlayed:'இன்று இரண்டு பாடங்களையும் விளையாடிவிட்டீர்கள் — நாளை திரும்பி வாருங்கள்.',
+    modeDone:(s,t)=>`✓ ${s}/${t} — முடிவுகள்`, playOther:name=>`${name} விளையாடு →`,
     loading:'விக்கிப்பீடியாவிலிருந்து கேள்விகள் உருவாக்கப்படுகின்றன…',
     questionOf:(n,t)=>`கேள்வி ${n} / ${t}`,
     nextQ:'அடுத்த கேள்வி →', seeResults:'முடிவுகளை காண →',
@@ -588,12 +616,13 @@ const LANGS = {
   },
   hi: { code:'hi', label:'हिन्दी', htmlLang:'hi',
     play:'🎯 खेलें', today:'🏆 आज', progress:'📈 प्रगति', about:'✦ परिचय',
-    tagline:'दस सवाल। एक दुनिया।',
+    tagline:'एक विषय चुनें। पाँच सवाल।',
     sub:'हर दिन, सभी एक ही सवालों के जवाब देते हैं।',
-    eyebrow:'दैनिक · 10 प्रश्न',
+    eyebrow:'दैनिक · 5 प्रश्न',
     pillHistory:'🏛 इतिहास', pillGeo:'🌍 भूगोल',
     playBtn:'आज खेलें', playAgain:'फिर खेलें',
-    alreadyPlayed:'आप आज खेल चुके हैं — कल वापस आएं।',
+    alreadyPlayed:'आप आज दोनों विषय खेल चुके हैं — कल वापस आएं।',
+    modeDone:(s,t)=>`✓ ${s}/${t} — परिणाम देखें`, playOther:name=>`${name} खेलें →`,
     loading:'Wikipedia से प्रश्न बनाए जा रहे हैं…',
     questionOf:(n,t)=>`प्रश्न ${n} / ${t}`,
     nextQ:'अगला प्रश्न →', seeResults:'परिणाम देखें →',
@@ -617,12 +646,13 @@ const LANGS = {
   },
   bn: { code:'bn', label:'বাংলা', htmlLang:'bn',
     play:'🎯 খেলুন', today:'🏆 আজকের', progress:'📈 অগ্রগতি', about:'✦ পরিচিতি',
-    tagline:'দশটি প্রশ্ন। এক পৃথিবী।',
+    tagline:'একটি বিষয় বেছে নিন। পাঁচটি প্রশ্ন।',
     sub:'প্রতিদিন, সবাই একই প্রশ্নের উত্তর দেয়।',
-    eyebrow:'দৈনিক · ১০ প্রশ্ন',
+    eyebrow:'দৈনিক · ৫ প্রশ্ন',
     pillHistory:'🏛 ইতিহাস', pillGeo:'🌍 ভূগোল',
     playBtn:'আজ খেলুন', playAgain:'আবার খেলুন',
-    alreadyPlayed:'আপনি আজ খেলেছেন — আগামীকাল ফিরে আসুন।',
+    alreadyPlayed:'আপনি আজ দুটি বিষয়ই খেলেছেন — আগামীকাল ফিরে আসুন।',
+    modeDone:(s,t)=>`✓ ${s}/${t} — ফলাফল দেখুন`, playOther:name=>`${name} খেলুন →`,
     loading:'Wikipedia থেকে প্রশ্ন তৈরি হচ্ছে…',
     questionOf:(n,t)=>`প্রশ্ন ${n} / ${t}`,
     nextQ:'পরের প্রশ্ন →', seeResults:'ফলাফল দেখুন →',
@@ -646,12 +676,13 @@ const LANGS = {
   },
   kn: { code:'kn', label:'ಕನ್ನಡ', htmlLang:'kn',
     play:'🎯 ಆಡಿ', today:'🏆 ಇಂದು', progress:'📈 ಪ್ರಗತಿ', about:'✦ ಬಗ್ಗೆ',
-    tagline:'ಹತ್ತು ಪ್ರಶ್ನೆಗಳು. ಒಂದು ಜಗತ್ತು.',
+    tagline:'ಒಂದು ವಿಷಯವನ್ನು ಆರಿಸಿ. ಐದು ಪ್ರಶ್ನೆಗಳು.',
     sub:'ಪ್ರತಿ ದಿನ, ಎಲ್ಲರೂ ಒಂದೇ ಪ್ರಶ್ನೆಗಳಿಗೆ ಉತ್ತರ ನೀಡುತ್ತಾರೆ.',
-    eyebrow:'ದೈನಂದಿನ · 10 ಪ್ರಶ್ನೆಗಳು',
+    eyebrow:'ದೈನಂದಿನ · 5 ಪ್ರಶ್ನೆಗಳು',
     pillHistory:'🏛 ಇತಿಹಾಸ', pillGeo:'🌍 ಭೂಗೋಳ',
     playBtn:'ಇಂದು ಆಡಿ', playAgain:'ಮತ್ತೆ ಆಡಿ',
-    alreadyPlayed:'ನೀವು ಇಂದು ಆಡಿದ್ದೀರಿ — ನಾಳೆ ಮರಳಿ ಬನ್ನಿ.',
+    alreadyPlayed:'ನೀವು ಇಂದು ಎರಡೂ ವಿಷಯಗಳನ್ನು ಆಡಿದ್ದೀರಿ — ನಾಳೆ ಮರಳಿ ಬನ್ನಿ.',
+    modeDone:(s,t)=>`✓ ${s}/${t} — ಫಲಿತಾಂಶ ನೋಡಿ`, playOther:name=>`${name} ಆಡಿ →`,
     loading:'Wikipedia ನಿಂದ ಪ್ರಶ್ನೆಗಳನ್ನು ರಚಿಸಲಾಗುತ್ತಿದೆ…',
     questionOf:(n,t)=>`ಪ್ರಶ್ನೆ ${n} / ${t}`,
     nextQ:'ಮುಂದಿನ ಪ್ರಶ್ನೆ →', seeResults:'ಫಲಿತಾಂಶ ನೋಡಿ →',
@@ -675,12 +706,13 @@ const LANGS = {
   },
   ja: { code:'ja', label:'日本語', htmlLang:'ja',
     play:'🎯 プレイ', today:'🏆 今日', progress:'📈 記録', about:'✦ について',
-    tagline:'10の問い。ひとつの世界。',
+    tagline:'分野を選んで、5つの問い。',
     sub:'毎日、全員が同じ問題に答えます。',
-    eyebrow:'毎日 · 10問',
+    eyebrow:'毎日 · 5問',
     pillHistory:'🏛 歴史', pillGeo:'🌍 地理',
     playBtn:'今日プレイ', playAgain:'もう一度プレイ',
-    alreadyPlayed:'今日はすでにプレイしました — 明日また来てください。',
+    alreadyPlayed:'今日は両方の分野をプレイしました — 明日また来てください。',
+    modeDone:(s,t)=>`✓ ${s}/${t} — 結果を見る`, playOther:name=>`${name}をプレイ →`,
     loading:'Wikipediaから問題を生成中…',
     questionOf:(n,t)=>`問題 ${n} / ${t}`,
     nextQ:'次の問題 →', seeResults:'結果を見る →',
@@ -768,12 +800,10 @@ function applyTranslations() {
   if (eyebrow) eyebrow.textContent = l.eyebrow;
   const titleSub = document.querySelector('.title-screen .title-sub');
   if (titleSub) titleSub.innerHTML = l.tagline + '<br>' + l.sub;
-  const pills = document.querySelectorAll('.title-screen .pill');
-  if (pills[0]) pills[0].textContent = l.pillHistory;
-  if (pills[1]) pills[1].textContent = l.pillGeo;
-  if (pills[2]) pills[2].textContent = l.pillGK;
-  const startBtn = document.getElementById('start-btn');
-  if (startBtn) startBtn.textContent = startBtn.dataset.playedToday === '1' ? l.playAgain : l.playBtn;
+  refreshModeButtons();
+  const lbH = document.getElementById('lb-mode-History'), lbG = document.getElementById('lb-mode-Geography');
+  if (lbH) lbH.textContent = l.pillHistory;
+  if (lbG) lbG.textContent = l.pillGeo;
   // Progress tab labels (re-render if visible)
   const privNote = document.getElementById('priv-note');
   if (privNote) privNote.textContent = l.localOnly;
@@ -803,6 +833,43 @@ document.addEventListener('click', e => {
 let dailyQuestions = null, dailyDate = null, dailyImage = null, dailyTranslations = {};
 let aboutStrings = [], aboutTranslations = {};
 let current = 0, score = 0, results = [], catScores = {}, isAnswered = false;
+// Subject games: the server still generates one 10-question day (5 History + 5
+// Geography); each subject is its own 5-question game over its half. `qIndex` maps a
+// position in the current game back to the question's index in the day's full list,
+// which is what dailyTranslations[lang] is keyed by.
+const MODES = ['History', 'Geography'];
+let currentMode = null, qIndex = [], lbMode = null;
+
+function modeLabel(mode) { return mode === 'Geography' ? t().catGeo : t().catHistory; }
+function otherMode(mode) { return mode === 'History' ? 'Geography' : 'History'; }
+// Sessions from before subject games have no `mode` (they were the 10-question mix).
+function todaySessionFor(local, mode) { return local.sessions.find(s => s.date === todayStr() && s.mode === mode); }
+
+function refreshModeButtons() {
+  const local = loadLocal();
+  MODES.forEach(mode => {
+    const btn = document.getElementById(`mode-btn-${mode}`); if (!btn) return;
+    const s = todaySessionFor(local, mode);
+    btn.classList.toggle('played', !!s);
+    btn.querySelector('.mode-name').textContent = modeLabel(mode);
+    btn.querySelector('.mode-status').textContent = s ? t().modeDone(s.score, s.total) : t().playBtn;
+  });
+  const msg = document.getElementById('already-msg');
+  if (msg) msg.textContent = MODES.every(m => todaySessionFor(local, m)) ? t().alreadyPlayed : '';
+}
+
+// A subject already played today opens its results; otherwise starts its game.
+function chooseMode(mode) {
+  const s = todaySessionFor(loadLocal(), mode);
+  if (s?.results) restoreResults(s); else startQuiz(mode);
+}
+
+// Narrow the day's questions to one subject, remembering original indices.
+function selectMode(mode, allQuestions) {
+  currentMode = mode;
+  qIndex = allQuestions.map((q, i) => q.category === mode ? i : -1).filter(i => i >= 0);
+  dailyQuestions = qIndex.map(i => allQuestions[i]);
+}
 
 // ══════════════════ INIT ══════════════════
 (async () => {
@@ -822,15 +889,13 @@ let current = 0, score = 0, results = [], catScores = {}, isAnswered = false;
   fetchAbout();
 
   const local = loadLocal();
-  const startBtn = document.getElementById('start-btn');
-  const todaySession = local.sessions.find(s => s.date === todayStr());
-  if (todaySession) {
-    document.getElementById('already-msg').textContent = t().alreadyPlayed;
-    if (startBtn) { startBtn.textContent = t().playAgain; startBtn.dataset.playedToday = '1'; }
-    // Show today's finished results/share screen directly rather than the title
-    // screen — it stays available until the player explicitly hits Play Again.
-    if (todaySession.results) await restoreResults(todaySession);
-  }
+  refreshModeButtons();
+  // Show the most recently finished subject's results/share screen directly rather
+  // than the title screen — it stays available until the player leaves it.
+  const latestToday = local.sessions
+    .filter(s => s.date === todayStr() && s.mode && s.results)
+    .sort((a, b) => (b.ts || 0) - (a.ts || 0))[0];
+  if (latestToday) await restoreResults(latestToday);
 })();
 
 // Reconstructs the results/share screen from a saved session (skips re-saving
@@ -839,12 +904,13 @@ async function restoreResults(session) {
   document.getElementById('title-screen').style.display = 'none';
   try {
     const data = await fetchDailyQuestions();
-    dailyQuestions = data.questions;
+    selectMode(session.mode, data.questions);
     dailyDate = data.date;
     dailyImage = data.dailyImage || null;
     dailyTranslations = data.translations || {};
   } catch {
     // Offline or the API failed — still show the score with a fallback postcard image.
+    currentMode = session.mode;
     dailyQuestions = new Array(session.total || session.results.length).fill(null);
   }
   score = session.score;
@@ -874,12 +940,13 @@ function showTab(t) {
 }
 
 // ══════════════════ QUIZ START ══════════════════
-function playAgain() {
+function playAgain(mode = currentMode) {
   document.getElementById('results-screen').style.display = 'none';
-  startQuiz();
+  startQuiz(mode);
 }
 
-async function startQuiz() {
+async function startQuiz(mode) {
+  if (!MODES.includes(mode)) mode = 'History';
   document.getElementById('title-screen').style.display = 'none';
   document.getElementById('quiz-screen').style.display = 'block';
   current = 0; score = 0; results = [];
@@ -889,7 +956,8 @@ async function startQuiz() {
   renderLoading(t().loading);
   try {
     const data = await fetchDailyQuestions();
-    dailyQuestions = data.questions;
+    selectMode(mode, data.questions);
+    if (!dailyQuestions.length) throw new Error('No questions for this subject today — please try again later.');
     dailyDate = data.date;
     dailyImage = data.dailyImage || null;
     dailyTranslations = data.translations || {};
@@ -925,7 +993,7 @@ function buildMap(id, n, cur, res) {
 // Returns localized overlay of question fields, falling back to English
 function getQ(idx) {
   const q = dailyQuestions[idx];
-  const tr = currentLang !== 'en' && dailyTranslations[currentLang]?.[idx];
+  const tr = currentLang !== 'en' && dailyTranslations[currentLang]?.[qIndex[idx]];
   if (!tr) return q;
   return { ...q, question: tr.question, options: tr.options, explanation: tr.explanation };
 }
@@ -1012,16 +1080,19 @@ async function showResults() {
   // Save local
   const local = loadLocal();
   const today = todayStr();
-  const alreadyToday = local.sessions.some(s => s.date === today);
-  if (!alreadyToday) {
+  const alreadyThisMode = !!todaySessionFor(local, currentMode);
+  if (!alreadyThisMode) {
+    // Streak counts days played in *either* subject, so only the day's first game moves it.
     // Derived from `today` itself (not a fresh new Date()) so this can't disagree with
     // todayStr()'s day boundary — a fresh local-time Date() here would silently drift
     // out of sync for non-UTC browsers, and especially for the IST-shifted Carta.In edition.
-    const yest = new Date(today); yest.setUTCDate(yest.getUTCDate()-1);
-    const yStr = yest.toISOString().split('T')[0];
-    local.streak = local.lastDate===yStr ? (local.streak||0)+1 : 1;
-    local.lastDate = today;
-    local.sessions.push({ date:today, score, cats:JSON.parse(JSON.stringify(catScores)), ts:Date.now(), results:[...results], total:dailyQuestions.length });
+    if (local.lastDate !== today) {
+      const yest = new Date(today); yest.setUTCDate(yest.getUTCDate()-1);
+      const yStr = yest.toISOString().split('T')[0];
+      local.streak = local.lastDate===yStr ? (local.streak||0)+1 : 1;
+      local.lastDate = today;
+    }
+    local.sessions.push({ date:today, mode:currentMode, score, cats:JSON.parse(JSON.stringify(catScores)), ts:Date.now(), results:[...results], total:dailyQuestions.length });
     local.sessions.sort((a,b)=>a.date.localeCompare(b.date));
     saveLocal(local);
   }
@@ -1034,11 +1105,11 @@ async function showResults() {
   const postcardCanvas = await generatePostcard({ score, total:dailyQuestions.length, verdict, results, date:today, image:dailyImage });
 
   const emojis = results.map(r=>r?'🟩':'🟥').join('');
-  const shareText = t().shareText(score, dailyQuestions.length, verdict, today, emojis);
+  const shareText = t().shareText(score, dailyQuestions.length, verdict, `${modeLabel(currentMode)} · ${today}`, emojis);
   const savedName = (local.playerName || '').replace(/"/g, '&quot;');
 
   document.getElementById('results-card').innerHTML = `
-    <div class="eyebrow">— ${today} —</div>
+    <div class="eyebrow">— ${modeLabel(currentMode)} · ${today} —</div>
     <div class="score-display">${score}<span style="font-size:30px;color:var(--text-muted)">/${dailyQuestions.length}</span></div>
     <div class="score-label">${t().correctAnswers}</div>
     <div class="verdict">${verdict}</div>
@@ -1081,6 +1152,9 @@ async function showResults() {
 
     <div style="display:flex;gap:8px;justify-content:center;margin-top:6px;flex-wrap:wrap;">
       <button class="share-btn secondary" onclick="goHome()">← Home</button>
+      ${todaySessionFor(loadLocal(), otherMode(currentMode))
+        ? `<button class="share-btn secondary" onclick="chooseMode('${otherMode(currentMode)}')">${modeLabel(otherMode(currentMode))} ✓</button>`
+        : `<button class="share-btn teal" onclick="playAgain('${otherMode(currentMode)}')">${t().playOther(modeLabel(otherMode(currentMode)))}</button>`}
       <button class="share-btn secondary" onclick="playAgain()">🔁 Play Again</button>
     </div>`;
 
@@ -1342,7 +1416,7 @@ async function generatePostcard({ score, total, verdict, results, date, image })
 function downloadPostcard() {
   const c = window._postcardCanvas; if (!c) return;
   const a = document.createElement('a');
-  a.download = `atlas-trivia-${todayStr()}.png`;
+  a.download = `carta-${(currentMode || 'daily').toLowerCase()}-${todayStr()}.png`;
   a.href = c.toDataURL('image/png');
   a.click();
   toast('Postcard saved!');
@@ -1351,7 +1425,7 @@ function downloadPostcard() {
 function buildChallengeUrl(name, sc, date) {
   const base = window.location.origin + window.location.pathname;
   const n = encodeURIComponent(name || 'Someone');
-  return `${base}?from=${n}&score=${sc}&date=${date}`;
+  return `${base}?from=${n}&score=${sc}&date=${date}&mode=${currentMode || ''}`;
 }
 
 function copyChallenge() {
@@ -1469,9 +1543,10 @@ async function submitScore() {
   const today = todayStr();
   const local = loadLocal();
 
-  // One leaderboard submission per day — check localStorage
-  if (local.lbSubmitted === today) {
-    toast("You've already posted your score today.");
+  // One leaderboard submission per subject per day — check localStorage
+  local.lbSubmittedModes = local.lbSubmittedModes?.date === today ? local.lbSubmittedModes : { date: today, modes: [] };
+  if (local.lbSubmittedModes.modes.includes(currentMode)) {
+    toast("You've already posted this score today.");
     return;
   }
 
@@ -1486,13 +1561,13 @@ async function submitScore() {
     const res = await fetch('/api/score', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ date: dailyDate || today, name, score, cats: catScores, results }),
+      body: JSON.stringify({ date: dailyDate || today, mode: currentMode, name, score, cats: catScores, results }),
     });
     if (!res.ok) throw new Error('Server error');
     const data = await res.json();
 
-    // Mark submitted so they can't post again today; remember the name for next time
-    local.lbSubmitted = today;
+    // Mark submitted so they can't post this subject again today; remember the name
+    local.lbSubmittedModes.modes.push(currentMode);
     local.playerName = name;
     saveLocal(local);
 
@@ -1510,11 +1585,15 @@ async function submitScore() {
 }
 
 // ══════════════════ LEADERBOARD ══════════════════
+function setLbMode(mode) { lbMode = mode; loadLeaderboard(); }
+
 async function loadLeaderboard() {
+  if (!MODES.includes(lbMode)) lbMode = currentMode || 'History';
+  MODES.forEach(m => document.getElementById(`lb-mode-${m}`)?.classList.toggle('active', m === lbMode));
   const el = document.getElementById('lb-content');
   el.innerHTML = '<div class="lb-empty" style="padding:32px 0;">Loading…</div>';
   try {
-    const res = await fetch(`/api/leaderboard?date=${todayStr()}`);
+    const res = await fetch(`/api/leaderboard?date=${todayStr()}&mode=${lbMode}`);
     if (!res.ok) throw new Error();
     const { scores } = await res.json();
     if (!scores?.length) {
@@ -1525,7 +1604,7 @@ async function loadLeaderboard() {
       <div class="lb-row${i === 0 ? ' lb-top' : ''}">
         <span class="lb-rank">${i === 0 ? '🥇' : i === 1 ? '🥈' : i === 2 ? '🥉' : `#${i+1}`}</span>
         <span class="lb-name">${e.name}</span>
-        <span class="lb-score">${e.score}/10</span>
+        <span class="lb-score">${e.score}/${e.total || 5}</span>
       </div>`).join('');
   } catch {
     el.innerHTML = '<div class="lb-empty" style="padding:32px 0;">Could not load leaderboard.</div>';
@@ -1651,8 +1730,10 @@ function renderProgress() {
   const d = loadLocal();
   const ss = d.sessions;
   const total = ss.length;
-  const avg = total ? (ss.reduce((a,s)=>a+s.score,0)/total).toFixed(1) : '—';
-  const best = total ? Math.max(...ss.map(s=>s.score)) : '—';
+  // Percent, not raw score: older sessions are 10-question mixes, newer ones 5-question subjects.
+  const pctOf = s => s.score / (s.total || 10);
+  const avg = total ? Math.round(ss.reduce((a,s)=>a+pctOf(s),0)/total*100)+'%' : '—';
+  const best = total ? Math.round(Math.max(...ss.map(pctOf))*100)+'%' : '—';
   document.getElementById('stat-grid').innerHTML = `
     <div class="stat-box"><div class="stat-val">${total}</div><div class="stat-lbl">${t().sessions}</div></div>
     <div class="stat-box"><div class="stat-val">${avg}</div><div class="stat-lbl">${t().avgScore}</div></div>
@@ -1672,18 +1753,19 @@ function renderProgress() {
     </div>`;
   }).join('');
   // Heatmap
-  const dm={};ss.forEach(s=>{dm[s.date]=s.score;});
+  const dm={};ss.forEach(s=>{dm[s.date]=Math.max(dm[s.date]??0,pctOf(s));}); // best game that day
   let hm='';
   const hmAnchor=new Date(todayStr());
-  for(let i=59;i>=0;i--){const dt=new Date(hmAnchor);dt.setUTCDate(hmAnchor.getUTCDate()-i);const ds=dt.toISOString().split('T')[0];const sc=dm[ds];let l=0;if(sc!==undefined)l=sc>=9?4:sc>=7?3:sc>=5?2:1;hm+=`<div class="hm-cell" data-l="${l}" title="${ds}${sc!==undefined?' — '+sc+'/10':''}"></div>`;}
+  for(let i=59;i>=0;i--){const dt=new Date(hmAnchor);dt.setUTCDate(hmAnchor.getUTCDate()-i);const ds=dt.toISOString().split('T')[0];const sc=dm[ds];let l=0;if(sc!==undefined)l=sc>=0.9?4:sc>=0.7?3:sc>=0.5?2:1;hm+=`<div class="hm-cell" data-l="${l}" title="${ds}${sc!==undefined?' — '+Math.round(sc*100)+'%':''}"></div>`;}
   document.getElementById('heatmap-wrap').innerHTML=hm;
   // History
   if(!ss.length){document.getElementById('history-wrap').innerHTML='<div style="text-align:center;padding:20px;font-family:var(--serif);font-style:italic;color:var(--text-muted)">No sessions yet</div>';return;}
   const rows=[...ss].reverse().slice(0,20).map(s=>{
-    const cls=s.score>=8?'high':s.score>=5?'mid':'low';
-    return `<tr><td style="color:var(--text-muted);font-size:12px">${s.date}</td><td><span class="score-badge ${cls}">${s.score}/10</span></td></tr>`;
+    const p=pctOf(s), cls=p>=0.8?'high':p>=0.5?'mid':'low';
+    const subj = s.mode ? modeLabel(s.mode) : `${t().catHistory} + ${t().catGeo}`;
+    return `<tr><td style="color:var(--text-muted);font-size:12px">${s.date}</td><td style="font-size:12px">${subj}</td><td><span class="score-badge ${cls}">${s.score}/${s.total || 10}</span></td></tr>`;
   }).join('');
-  document.getElementById('history-wrap').innerHTML=`<table class="history-table"><thead><tr><th>Date</th><th>Score</th></tr></thead><tbody>${rows}</tbody></table>`;
+  document.getElementById('history-wrap').innerHTML=`<table class="history-table"><thead><tr><th>Date</th><th></th><th>Score</th></tr></thead><tbody>${rows}</tbody></table>`;
 }
 
 function drawLineChart(sessions) {
@@ -1694,7 +1776,7 @@ function drawLineChart(sessions) {
   canvas.width=rect.width*dpr; canvas.height=150*dpr;
   canvas.style.width=rect.width+'px'; canvas.style.height='150px';
   ctx.scale(dpr,dpr);
-  const W=rect.width,H=150,P={t:14,r:14,b:28,l:26};
+  const W=rect.width,H=150,P={t:14,r:14,b:28,l:30};
   const iW=W-P.l-P.r,iH=H-P.t-P.b;
   ctx.clearRect(0,0,W,H);
   // Canvas can't read CSS custom properties directly — resolve them once here so this
@@ -1705,11 +1787,12 @@ function drawLineChart(sessions) {
         vermilion = tok('--p-vermilion'), ivory = tok('--p-ivory'), serif = tok('--p-serif'), sans = tok('--p-sans');
   if(!sessions.length){ctx.fillStyle=`rgba(${inkRgb},0.4)`;ctx.font=`italic 14px ${serif}`;ctx.textAlign='center';ctx.fillText('Play your first game to see your curve',W/2,H/2);return;}
   const pts=sessions.slice(-30);const n=pts.length;
-  [0,5,10].forEach(v=>{const y=P.t+iH-(v/10)*iH;ctx.strokeStyle=`rgba(${inkRgb},0.08)`;ctx.lineWidth=1;ctx.setLineDash([3,4]);ctx.beginPath();ctx.moveTo(P.l,y);ctx.lineTo(P.l+iW,y);ctx.stroke();ctx.fillStyle=`rgba(${inkRgb},0.5)`;ctx.font=`10px ${sans}`;ctx.textAlign='right';ctx.fillText(v,P.l-4,y+3.5);});
+  [0,50,100].forEach(v=>{const y=P.t+iH-(v/100)*iH;ctx.strokeStyle=`rgba(${inkRgb},0.08)`;ctx.lineWidth=1;ctx.setLineDash([3,4]);ctx.beginPath();ctx.moveTo(P.l,y);ctx.lineTo(P.l+iW,y);ctx.stroke();ctx.fillStyle=`rgba(${inkRgb},0.5)`;ctx.font=`10px ${sans}`;ctx.textAlign='right';ctx.fillText(v,P.l-4,y+3.5);});
   ctx.setLineDash([]);
   ctx.strokeStyle=gold;ctx.lineWidth=2;ctx.lineJoin='round';ctx.beginPath();
-  pts.forEach((s,i)=>{const x=P.l+(n>1?(i/(n-1))*iW:iW/2),y=P.t+iH-(s.score/10)*iH;i===0?ctx.moveTo(x,y):ctx.lineTo(x,y);});ctx.stroke();
-  pts.forEach((s,i)=>{const x=P.l+(n>1?(i/(n-1))*iW:iW/2),y=P.t+iH-(s.score/10)*iH;ctx.beginPath();ctx.arc(x,y,4,0,Math.PI*2);ctx.fillStyle=s.score>=8?ink:s.score>=5?gold:vermilion;ctx.fill();ctx.strokeStyle=ivory;ctx.lineWidth=1.5;ctx.stroke();});
+  const pct=s=>s.score/(s.total||10);
+  pts.forEach((s,i)=>{const x=P.l+(n>1?(i/(n-1))*iW:iW/2),y=P.t+iH-pct(s)*iH;i===0?ctx.moveTo(x,y):ctx.lineTo(x,y);});ctx.stroke();
+  pts.forEach((s,i)=>{const x=P.l+(n>1?(i/(n-1))*iW:iW/2),y=P.t+iH-pct(s)*iH;ctx.beginPath();ctx.arc(x,y,4,0,Math.PI*2);ctx.fillStyle=pct(s)>=0.8?ink:pct(s)>=0.5?gold:vermilion;ctx.fill();ctx.strokeStyle=ivory;ctx.lineWidth=1.5;ctx.stroke();});
   if(n>0){ctx.fillStyle=`rgba(${inkRgb},0.5)`;ctx.font=`10px ${sans}`;ctx.textAlign='left';ctx.fillText(pts[0].date.slice(5),P.l,H-6);if(n>1){ctx.textAlign='right';ctx.fillText(pts[n-1].date.slice(5),P.l+iW,H-6);}}
 }
 
@@ -1718,14 +1801,14 @@ function downloadCSV() {
   const d = loadLocal();
   if (!d.sessions.length) { toast('No sessions to export yet'); return; }
   const rows = [
-    ['Date', 'Score', 'Out Of', 'History %', 'Geography %']
+    ['Date', 'Subject', 'Score', 'Out Of', 'History %', 'Geography %']
   ];
   d.sessions.forEach(s => {
     const pct = cat => {
       const v = s.cats?.[cat];
       return v?.t ? Math.round(v.c / v.t * 100) + '%' : '—';
     };
-    rows.push([s.date, s.score, 10, pct('History'), pct('Geography')]);
+    rows.push([s.date, s.mode || 'Mixed', s.score, s.total || 10, pct('History'), pct('Geography')]);
   });
   const csv = rows.map(r => r.join(',')).join('\n');
   const blob = new Blob([csv], { type: 'text/csv' });
@@ -1740,11 +1823,7 @@ function downloadCSV() {
 function goHome() {
   document.getElementById('results-screen').style.display='none';
   document.getElementById('title-screen').style.display='block';
-  const local=loadLocal();
-  if(local.sessions.some(s=>s.date===todayStr())){
-    document.getElementById('already-msg').textContent="You've played today — come back tomorrow or play again for fun.";
-    document.getElementById('start-btn').textContent='Play Again';
-  }
+  refreshModeButtons();
 }
 
 function toast(msg) {

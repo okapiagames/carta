@@ -49,10 +49,13 @@ IN_COUNT=$(npx wrangler kv key get "in:player_count:$TODAY" --namespace-id="$KV_
 echo "global player_count:$TODAY = ${GLOBAL_COUNT:-0} / 50000"
 echo "in     player_count:$TODAY = ${IN_COUNT:-0} / 50000"
 
-GLOBAL_SCORES=$(npx wrangler kv key get "scores:$TODAY" --namespace-id="$KV_NAMESPACE_ID" --remote 2>/dev/null | python3 -c "import json,sys; print(len(json.load(sys.stdin)))" 2>/dev/null)
-IN_SCORES=$(npx wrangler kv key get "in:scores:$TODAY" --namespace-id="$KV_NAMESPACE_ID" --remote 2>/dev/null | python3 -c "import json,sys; print(len(json.load(sys.stdin)))" 2>/dev/null)
-echo "global leaderboard posts today = ${GLOBAL_SCORES:-0}"
-echo "in     leaderboard posts today = ${IN_SCORES:-0}"
+# Leaderboards are per subject (scores:History:DATE / scores:Geography:DATE); the bare
+# scores:DATE key only collects posts from clients older than subject games.
+count_posts() { npx wrangler kv key get "$1" --namespace-id="$KV_NAMESPACE_ID" --remote 2>/dev/null | python3 -c "import json,sys; print(len(json.load(sys.stdin)))" 2>/dev/null || echo 0; }
+for SITE_PREFIX in "" "in:"; do
+  LABEL=$([ -z "$SITE_PREFIX" ] && echo "global" || echo "in    ")
+  echo "$LABEL leaderboard posts today = History $(count_posts "${SITE_PREFIX}scores:History:$TODAY"), Geography $(count_posts "${SITE_PREFIX}scores:Geography:$TODAY"), legacy $(count_posts "${SITE_PREFIX}scores:$TODAY")"
+done
 
 GLOBAL_IG=$(npx wrangler kv key get "instagram_clicks:$TODAY" --namespace-id="$KV_NAMESPACE_ID" --remote 2>/dev/null)
 IN_IG=$(npx wrangler kv key get "in:instagram_clicks:$TODAY" --namespace-id="$KV_NAMESPACE_ID" --remote 2>/dev/null)

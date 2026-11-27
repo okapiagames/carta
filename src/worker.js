@@ -444,7 +444,7 @@ const EXAMPLE_QUESTIONS = [
 export {
   PERSONA, HISTORY_RULES, GEOGRAPHY_RULES, QUESTION_CRAFT_RULES, ANSWER_OPTION_RULES,
   EXPLANATION_RULES, ACCURACY_RULES, CONTENT_TONE_RULES, ACCESSIBLE_DIFFICULTY,
-  CHALLENGING_DIFFICULTY, TOPIC_SLOTS, CATEGORY_POOL,
+  CHALLENGING_DIFFICULTY, TOPIC_SLOTS, CATEGORY_POOL, pickGeoWalkArticle, pickHistoryWalkArticle,
 };
 
 // The India edition's "day" rolls over at IST midnight, not UTC midnight — IST is
@@ -605,12 +605,362 @@ async function fetchRandomArticleFromRegions(env, allowedRegions, usedTopics, us
   return null;
 }
 
+// ── Global geography: random walk from Wikipedia's Geography contents page ───
+// Each global Geography slot walks
+//     index → "Outline of <place>" → (optionally) a sub-hub like "Rivers of <place>" → article
+// instead of drawing from CATEGORY_POOL (kept as the fallback). The index's Outlines
+// section gives ~400 per-country/region/city hubs, so coverage spreads across the
+// world by construction. Free link-following was tested and drifts off-topic within
+// 1-2 hops (Glacier → Al Jazeera → FIFA World Cup), so every hop is constrained:
+// only an outline's "Geography of <place>" section is followed, sub-hubs must be
+// geography pages naming the place, and the final article must name the place too.
+const GEO_INDEX_PAGE = 'Wikipedia:Contents/Geography and places';
+const GEO_INDEX_SECTIONS = ['Outlines'];
+const GEO_FAME_MIN_VIEWS_30D = 200 * 30; // accessible slots: ~200+ views/day
+// Second-hop pages: geography collections about one place ("Rivers of Eritrea",
+// "Geography of Chile", "List of national parks of Kenya"). Followed, never used as the article.
+const GEO_SUBHUB = /^(List of )?(Geography|Rivers|Lakes|Mountains|Mountain ranges|Mountain passes|Islands|Volcanoes|Deserts|Beaches|Waterfalls|Caves|Glaciers|Protected areas|National parks|Nature reserves|World Heritage Sites|Regions|Provinces|States|Districts|Counties|Cities|Cities and towns|Towns|Municipalities|Ecoregions|Climate|Wildlife|Fauna|Flora|Environment|Biodiversity|Landforms|Bays|Peninsulas|Extreme points|Places|Natural history)( and [\w ]+)? (of|in)\b/i;
+// Never the article itself: index/list/meta pages, sub-hubs, and the generic concepts
+// every outline links ("Capital city", "Northern Hemisphere", "Member states of NATO"),
+// and events (elections, battles, wars) that sub-hub pages link but aren't geography.
+const GEO_LINK_EXCLUDE = /^(Outline|Outlines|Glossary|Lists?|Index|Timeline|Bibliography) of\b|^List of\b|listings in\b|^Endemic |^Demographics? of\b|^Administrative divisions of\b|^Subdivisions of\b|\(disambiguation\)|^\d{1,4}s?( BC| AD| BCE| CE)?$|^(January|February|March|April|May|June|July|August|September|October|November|December)\b|^ISO \d|^UTC|Time zone|Coordinated Universal Time|^Geographic coordinate system$|^(Northern|Southern|Eastern|Western) Hemisphere$|^\d{3,4}\b|\b(elections?|referendums?|battles?|sieges?|wars?|treaty|massacre|coups?|uprising|revolution|protests|riots|campaign|assassination)\b|^(Capital city|Capital \(political\)|Nation state|Sovereign state|Landlocked country|Country|Island country|City-state|Unitary state|Federation|Member states? of\b.*)$/i;
+// Everything from the first of these onward is navboxes/references, not body text.
+const GEO_BODY_END_MARKERS = ['class="navbox', 'id="See_also"', 'id="References"', 'id="Notes"', 'id="External_links"', 'id="Further_reading"'];
+
+const geoLinkMemo = new Map(); // per-isolate: concurrent slots share one fetch per page
+
+// Outline hubs on the index that aren't a single place, so the "names the place" check can't apply.
+const GEO_NON_PLACE_HUBS = new Set(['Outline of geography', 'Outline of caves', 'Outline of Washington (state) infrastructure', 'Outline of African diaspora']);
+const PLACE_STOPWORDS = new Set(['republic', 'democratic', 'islands', 'island', 'united', 'states', 'state', 'kingdom', 'federated', 'north', 'south', 'east', 'west', 'central', 'northern', 'southern', 'western', 'eastern', 'saint', 'collectivity', 'arab', 'country', 'city', 'and', 'the', 'of', 'india', 'range']);
+
+// Distinctive words of a place name, used to check an article is really about it:
+// "Bosnia and Herzegovina" → [bosnia and herzegovina, bosnia, herzegovina];
+// "Punjab, India" → [punjab, india, punjab]; "Georgia (country)" → [georgia].
+function placeKeywords(place) {
+  const clean = place.replace(/\s*\(.*?\)\s*/g, ' ').trim().toLowerCase();
+  const words = clean.split(/[\s,–-]+/).filter(w => w.length >= 4 && !PLACE_STOPWORDS.has(w));
+  return [...new Set([clean, ...words])];
+}
+
+// Whole-word, case-insensitive: "Niger" must not match "Nigeria".
+function mentionsPlace(text, placeWords) {
+  const t = text.toLowerCase();
+  return placeWords.some(w => new RegExp(`(^|[^\\p{L}])${w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}($|[^\\p{L}])`, 'u').test(t));
+}
+
+function isGeoLeaf(title) {
+  return !EXCLUDED_TITLE_PREFIXES.some(p => title.startsWith(p)) && !GEO_LINK_EXCLUDE.test(title) && !GEO_SUBHUB.test(title);
+}
+
+// ── Hub → country grouping, for weighting the walk by country ───────────────
+// Without it the US alone is ~57 of ~400 hubs (every state plus several cities),
+// India 30, Canada 16 — so ~15% of geography draws would be American. The index
+// already encodes the hierarchy two ways: nested lists ("India" → "States of India:
+// Andhra Pradesh • Assam …") and brackets after a country ("Italy (Milan, Naples, Rome)").
+// parseGeoHubs walks both and maps every hub to its top-most real-place ancestor, so
+// the walk can pick a country uniformly first, then a hub within it.
+// Continents/regions/collections that nest countries but are never a country group.
+const GEO_REGION_HUBS = new Set(['geography', 'caves', 'the Cascade Range', 'Africa', 'Asia', 'Europe', 'North America', 'Oceania', 'South America', 'African diaspora', 'the Caribbean', 'the European Union', 'Antarctica']);
+// Listed under a separate "Union Territories of India:" block the nesting doesn't link back.
+const GEO_HUB_GROUP_OVERRIDES = { 'Jammu and Kashmir': 'India', 'Ladakh': 'India' };
+
+function parseGeoHubs(html) {
+  // Reduce to list structure + Outline links: other tags' attributes contain brackets
+  // (title="Outline of Georgia (country)") that would confuse the bracket tracking.
+  const marked = html
+    .replace(/<a\b[^>]*href="\/wiki\/Outline_of_([^"#?]+)"[^>]*>/g, (m, t) => {
+      try { return `\u0001${decodeURIComponent(t).replace(/_/g, ' ')}\u0002`; } catch { return ''; }
+    })
+    .replace(/<(?!\/?(dl|dd|ul|li)\b)[^>]*>/g, '');
+  const parentOf = new Map();
+  const lists = [{ parent: null }], items = [], parens = [];
+  for (const m of marked.matchAll(/<(\/?)(dl|ul|dd|li)\b[^>]*>|\u0001([^\u0002]+)\u0002|\(|\)/g)) {
+    const [tok, close, tag, hub] = m;
+    if (tag === 'dl' || tag === 'ul') {
+      if (close) { if (lists.length > 1) lists.pop(); }
+      else lists.push({ parent: items.at(-1)?.lastHub ?? lists.at(-1).parent });
+    } else if (tag) {
+      if (close) items.pop(); else items.push({ lastHub: null });
+    } else if (tok === '(') parens.push(items.at(-1)?.lastHub ?? null);
+    else if (tok === ')') parens.pop();
+    else if (hub) {
+      if (!parentOf.has(hub)) parentOf.set(hub, parens.length ? parens.at(-1) : lists.at(-1).parent);
+      if (!parens.length && items.length) items.at(-1).lastHub = hub;
+    }
+  }
+  const pairs = [];
+  for (const hub of parentOf.keys()) {
+    let group = hub, cur = parentOf.get(hub), guard = 0;
+    while (cur && guard++ < 10) { if (!GEO_REGION_HUBS.has(cur)) group = cur; cur = parentOf.get(cur); }
+    pairs.push([hub, GEO_HUB_GROUP_OVERRIDES[hub] || group]);
+  }
+  return pairs;
+}
+
+// Article links in a page's body, cached in KV for 7 days — these pages change
+// rarely, and Wikipedia rate-limits shared Cloudflare egress IPs aggressively.
+//   mode 'index'   — the contents page's GEO_INDEX_SECTIONS, returned as [hub, country]
+//                    pairs via parseGeoHubs instead of a flat title list
+//   mode 'outline' — only the outline's top-level "Geography of <place>" section; the
+//                    whole outline produced "Handover of Hong Kong" and "Same-sex
+//                    marriage in Vermont" for geography slots
+//   mode 'article' — the body up to See also / References / navboxes
+//   mode 'sections' — [[heading, links[]], …] for each top-level (h2) section of an
+//                    article, minus back-matter (See also, References, …). Used for
+//                    "History of <country>", whose h2 sections are its eras.
+function fetchBodyLinks(env, page, mode) {
+  const kvKey = `geolinks:${mode === 'index' ? 'hubs:' : mode === 'sections' ? 'sections:' : ''}${page.replace(/\s+/g, '_')}`;
+  if (geoLinkMemo.has(kvKey)) return geoLinkMemo.get(kvKey);
+  if (geoLinkMemo.size > 200) geoLinkMemo.clear();
+  const p = (async () => {
+    const cached = await env.TRIVIA_KV.get(kvKey, 'json');
+    if (cached) return cached;
+    try {
+      const url = `https://en.wikipedia.org/w/api.php?action=parse&page=${encodeURIComponent(page)}&prop=text&redirects=1&format=json&formatversion=2`;
+      const res = await fetch(url, { headers: { 'User-Agent': WIKI_UA } });
+      if (!res.ok) return [];
+      let html = (await res.json()).parse?.text || '';
+      const sectionsWhere = (headingRe, keep) => {
+        const parts = html.split(headingRe);
+        const picked = [];
+        for (let i = 1; i < parts.length; i += 2) if (keep(parts[i])) picked.push(parts[i + 1]);
+        return picked;
+      };
+      let picked = [];
+      if (mode === 'index') {
+        // Headings carry ids like "Outlines" or (on templated contents pages) "h-Outlines".
+        picked = sectionsWhere(/<h[23][^>]*\sid="([^"]+)"/, id => GEO_INDEX_SECTIONS.includes(id.replace(/^h-/, '').replace(/_/g, ' ')));
+      } else if (mode === 'outline') {
+        picked = sectionsWhere(/<h2[^>]*\sid="([^"]+)"/, id => /^Geography/i.test(id)).map(h => h.split('<h2')[0]);
+      }
+      if (mode === 'sections') {
+        const linksIn = h => [...new Set([...h.matchAll(/href="\/wiki\/([^"#?:]+)/g)].map(m => {
+          try { return decodeURIComponent(m[1]).replace(/_/g, ' '); } catch { return null; }
+        }).filter(Boolean))];
+        const secs = sectionsWhere(/<h2[^>]*\sid="([^"]+)"/, () => true);
+        const ids = [...html.matchAll(/<h2[^>]*\sid="([^"]+)"/g)].map(m => m[1].replace(/_/g, ' '));
+        const out = ids.map((id, i) => [id, linksIn((secs[i] || '').split('<h2')[0])])
+          .filter(([id, links]) => !HISTORY_BACKMATTER.test(id) && links.length >= 3);
+        if (out.length) await env.TRIVIA_KV.put(kvKey, JSON.stringify(out), { expirationTtl: 7 * 86400 });
+        return out;
+      }
+      if (mode === 'index') {
+        const pairs = picked.length ? parseGeoHubs(picked.join('')) : [];
+        if (pairs.length) await env.TRIVIA_KV.put(kvKey, JSON.stringify(pairs), { expirationTtl: 7 * 86400 });
+        return pairs;
+      }
+      if (picked.length) {
+        html = picked.join('');
+      } else {
+        const ends = GEO_BODY_END_MARKERS.map(m => html.indexOf(m)).filter(i => i > 0);
+        if (ends.length) html = html.slice(0, Math.min(...ends));
+      }
+      const titles = [...new Set(
+        [...html.matchAll(/href="\/wiki\/([^"#?:]+)/g)].map(m => {
+          try { return decodeURIComponent(m[1]).replace(/_/g, ' '); } catch { return null; }
+        }).filter(Boolean)
+      )];
+      if (titles.length) await env.TRIVIA_KV.put(kvKey, JSON.stringify(titles), { expirationTtl: 7 * 86400 });
+      return titles;
+    } catch {
+      return [];
+    }
+  })();
+  geoLinkMemo.set(kvKey, p);
+  p.then(r => { if (!r.length) geoLinkMemo.delete(kvKey); }); // don't memoize failures
+  return p;
+}
+
+// 30-day pageviews AND plain-text intro for up to 20 titles in ONE request (20 is the
+// API's cap for intro extracts) — replaces a per-article summary fetch, so a whole
+// slot costs 1-3 subrequests. Titles come back resolved (after redirects);
+// disambiguation pages are dropped. `quality` is 'FA'/'GA' for Featured/Good articles,
+// read from the "Featured articles"/"Good articles" categories their
+// {{featured article}}/{{good article}} topicons add — same request, no extra cost.
+async function fetchCandidateInfo(titles) {
+  try {
+    const url = `https://en.wikipedia.org/w/api.php?action=query&prop=pageviews|pageprops|extracts|categories&pvipdays=30&ppprop=disambiguation&clcategories=${encodeURIComponent('Category:Featured articles|Category:Good articles')}&cllimit=max&exintro=1&explaintext=1&exlimit=20&redirects=1&format=json&formatversion=2&titles=${encodeURIComponent(titles.slice(0, 20).join('|'))}`;
+    const res = await fetch(url, { headers: { 'User-Agent': WIKI_UA } });
+    if (!res.ok) return null;
+    const pages = (await res.json()).query?.pages || [];
+    return pages
+      .filter(p => !p.missing && !(p.pageprops && 'disambiguation' in p.pageprops))
+      .map(p => ({
+        title: p.title,
+        views: Object.values(p.pageviews || {}).reduce((s, v) => s + (v || 0), 0),
+        extract: (p.extract || '').trim(),
+        quality: (p.categories || []).some(c => c.title === 'Category:Featured articles') ? 'FA'
+          : (p.categories || []).some(c => c.title === 'Category:Good articles') ? 'GA' : null,
+      }));
+  } catch {
+    return null;
+  }
+}
+
+const pickRandom = arr => arr[Math.floor(Math.random() * arr.length)];
+
+async function pickGeoWalkArticle(env, usedTopics, usedInBatch, accessible) {
+  const pairs = (await fetchBodyLinks(env, GEO_INDEX_PAGE, 'index'))
+    .map(([name, group]) => [`Outline of ${name}`, group])
+    .filter(([hub]) => !GEO_NON_PLACE_HUBS.has(hub));
+  if (!pairs.length) return null;
+  const hubs = pairs.map(([hub]) => hub);
+  // Weight by country: pick a country uniformly, then one of its hubs uniformly, so the
+  // US's 57 hubs together get the same share as Tuvalu's one.
+  const hubsByGroup = new Map();
+  for (const [hub, group] of pairs) {
+    if (!hubsByGroup.has(group)) hubsByGroup.set(group, []);
+    hubsByGroup.get(group).push(hub);
+  }
+  const groups = [...hubsByGroup.values()];
+  // Anything with its own outline is a country/state/city-level place (e.g. a neighbour
+  // listed in "Outline of Botswana" → Zambia). Skip those as the final article so the
+  // walk lands on features *within* the place — rivers, ranges, parks — instead of the
+  // same ~400 country/state/city articles over and over.
+  const hubPlaces = new Set(hubs.map(t => t.slice('Outline of '.length).replace(/^the /i, '').toLowerCase()));
+  const isUsed = t => usedTopics.has(t.toLowerCase()) || usedInBatch.has(t.toLowerCase());
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const hub = pickRandom(pickRandom(groups));
+    const self = hub.slice('Outline of '.length);
+    const place = self.replace(/^the /i, '');
+    const placeWords = placeKeywords(place);
+    const path = [hub];
+
+    const hubLinks = await fetchBodyLinks(env, hub, 'outline');
+    const subhubs = hubLinks.filter(t => GEO_SUBHUB.test(t) && mentionsPlace(t, placeWords));
+    let pool = hubLinks.filter(isGeoLeaf);
+    // The outline's own geography section is short and mostly generic, so usually go
+    // one hop deeper into a "Rivers of / Mountains of / Geography of <place>" page.
+    if (subhubs.length && (Math.random() < 0.8 || pool.length < 5)) {
+      const sub = pickRandom(subhubs);
+      const subLeaves = (await fetchBodyLinks(env, sub, 'article')).filter(isGeoLeaf);
+      if (subLeaves.length >= 3) { pool = subLeaves; path.push(sub); }
+    }
+    pool = pool.filter(t => t !== self && !hubPlaces.has(t.toLowerCase()) && !isUsed(t));
+    if (!pool.length) continue;
+
+    // Titles naming the place are likelier to be about it; fill the rest randomly.
+    const shuffled = [...pool].sort(() => Math.random() - 0.5);
+    const named = shuffled.filter(t => mentionsPlace(t, placeWords));
+    const sample = [...new Set([...named.slice(0, 10), ...shuffled])].slice(0, 20);
+    const info = await fetchCandidateInfo(sample);
+    if (!info) continue;
+
+    const ok = info.filter(p =>
+      p.extract.length >= 150 &&
+      isGeoLeaf(p.title) &&                       // re-check after redirects
+      !hubPlaces.has(p.title.toLowerCase()) &&
+      p.title.toLowerCase() !== place.toLowerCase() &&
+      !isUsed(p.title) &&
+      // Outlines also link boilerplate every country shares ("Head of government");
+      // the article has to actually name the hub's place.
+      mentionsPlace(`${p.title} ${p.extract}`, placeWords) &&
+      (!accessible || p.views >= GEO_FAME_MIN_VIEWS_30D));
+    if (!ok.length) continue;
+
+    // Prefer Featured/Good articles when the hub offers any (reviewed for accuracy and
+    // completeness, so better question seeds) — but never require them: FA/GA geography
+    // is only ~1,570 articles and ~65% US/UK (sampled Nov 2026), so requiring it would
+    // undo the walk's global spread. Accessible: among the best-known, at random (so a
+    // hub isn't always the same pick). Challenging: anything that passed.
+    const reviewed = ok.filter(p => p.quality);
+    const pickFrom = reviewed.length ? reviewed : ok;
+    const choice = accessible
+      ? pickRandom([...pickFrom].sort((a, b) => b.views - a.views).slice(0, 6))
+      : pickRandom(pickFrom);
+    path.push(choice.title + (choice.quality ? ` [${choice.quality}]` : ''));
+    return { title: choice.title, summary: choice.extract.slice(0, 500), region: place, type: 'Geography', quality: choice.quality, via: path.join(' → ') };
+  }
+  return null;
+}
+
+// ── Global history: country × era walk ──────────────────────────────────────
+// Wikipedia:Contents/History_and_events was evaluated as the index (Nov 2026) but
+// isn't equitable on its own: its per-place outlines are a grab-bag of US state
+// histories, Cold War orders of battle and mostly Western wars, with Africa, Latin
+// America and SE Asia barely present. What it does give is the era spine (prehistory
+// → ancient → post-classical → early modern → modern), and every country's
+// "History of <country>" article is laid out along that same spine as its h2
+// sections. So each global History slot picks a country uniformly from the same
+// 247 country groups the geography walk uses, then an era (h2 section) of that
+// country's history uniformly, then an article linked from it — even across both
+// place and time. CATEGORY_POOL remains the fallback.
+const HISTORY_BACKMATTER = /^(See also|References|Notes|Citations|Sources|Primary sources|Secondary sources|Bibliography|Further reading|External links|Historiography|Footnotes|Works cited|Explanatory notes|Gallery|Demographics|Demography|Population|Overview|Etymology)$/i;
+// Never the article: lists/timelines/dates, and generic concepts era sections link
+// ("Monarchy", "Colonialism") that don't name the country — the place check below
+// also catches most of those.
+const HIST_LINK_EXCLUDE = /^(Outline|Glossary|Lists?|Index|Timeline|Bibliography|Historiography) of\b|^List of\b|^Timeline\b|\(disambiguation\)|^\d{1,4}s?( BC| AD| BCE| CE)?$|^\d{1,2}(st|nd|rd|th) century( BC| BCE)?$|^(January|February|March|April|May|June|July|August|September|October|November|December)\b|^ISO \d|^Demographics? of\b|^Geography of\b|^Economy of\b|^Politics of\b|^Culture of\b/i;
+
+function isHistLeaf(title) {
+  return !EXCLUDED_TITLE_PREFIXES.some(p => title.startsWith(p)) && !HIST_LINK_EXCLUDE.test(title);
+}
+
+async function pickHistoryWalkArticle(env, usedTopics, usedInBatch, accessible) {
+  const pairs = await fetchBodyLinks(env, GEO_INDEX_PAGE, 'index');
+  if (!pairs.length) return null;
+  const countries = [...new Set(pairs.map(([, group]) => group))].filter(g => !GEO_REGION_HUBS.has(g));
+  const hubPlaces = new Set(pairs.map(([name]) => name.replace(/^the /i, '').toLowerCase()));
+  const isUsed = t => usedTopics.has(t.toLowerCase()) || usedInBatch.has(t.toLowerCase());
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const country = pickRandom(countries);
+    const place = country.replace(/^the /i, '');
+    const placeWords = placeKeywords(place);
+    const hub = `History of ${country}`;
+    const eras = await fetchBodyLinks(env, hub, 'sections');
+    if (!eras.length) continue;
+    const [era, eraLinks] = pickRandom(eras);
+
+    const pool = eraLinks.filter(t => isHistLeaf(t) && !hubPlaces.has(t.toLowerCase()) && !isUsed(t) && t !== hub);
+    if (!pool.length) continue;
+    const shuffled = [...pool].sort(() => Math.random() - 0.5);
+    const named = shuffled.filter(t => mentionsPlace(t, placeWords));
+    const info = await fetchCandidateInfo([...new Set([...named.slice(0, 10), ...shuffled])].slice(0, 20));
+    if (!info) continue;
+
+    const ok = info.filter(p =>
+      p.extract.length >= 150 &&
+      isHistLeaf(p.title) &&                       // re-check after redirects
+      !hubPlaces.has(p.title.toLowerCase()) &&
+      !isUsed(p.title) &&
+      mentionsPlace(`${p.title} ${p.extract}`, placeWords) &&
+      (!accessible || p.views >= GEO_FAME_MIN_VIEWS_30D));
+    if (!ok.length) continue;
+
+    const reviewed = ok.filter(p => p.quality);     // prefer Featured/Good, never require
+    const pickFrom = reviewed.length ? reviewed : ok;
+    const choice = accessible
+      ? pickRandom([...pickFrom].sort((a, b) => b.views - a.views).slice(0, 6))
+      : pickRandom(pickFrom);
+    return {
+      title: choice.title, summary: choice.extract.slice(0, 500), region: place, type: 'History', quality: choice.quality,
+      via: `${hub} → ${era} → ${choice.title}${choice.quality ? ` [${choice.quality}]` : ''}`,
+    };
+  }
+  return null;
+}
+
 // ── Layers 1-3 combined: pick one article to seed a given slot type ──────────
 // preferBroad narrows sourcing to the region's most widely-recognized categories (for
 // accessible slots) rather than its full depth (used for challenging slots, unchanged).
 // allowedRegions (array or null) restricts both the category pool AND the random-article
 // fallback to those regions — null preserves the original unrestricted global behavior.
 async function pickArticleForSlot(env, type, usedTopics, usedInBatch, preferBroad = false, allowedRegions = null) {
+  // Global geography walks Wikipedia's Geography contents page; CATEGORY_POOL below
+  // is the fallback if the walk can't land an article (rate-limited, empty hub, …).
+  if (type === 'Geography' && !allowedRegions) {
+    const walked = await pickGeoWalkArticle(env, usedTopics, usedInBatch, preferBroad);
+    if (walked) return walked;
+    console.warn('pickArticleForSlot: geography walk failed, falling back to CATEGORY_POOL');
+  }
+  // Global history: country × era walk (see pickHistoryWalkArticle); same fallback.
+  if (type === 'History' && !allowedRegions) {
+    const walked = await pickHistoryWalkArticle(env, usedTopics, usedInBatch, preferBroad);
+    if (walked) return walked;
+    console.warn('pickArticleForSlot: history walk failed, falling back to CATEGORY_POOL');
+  }
+
   let typedPool = CATEGORY_POOL.filter(c => c.type === type);
   if (allowedRegions) typedPool = typedPool.filter(c => allowedRegions.includes(c.region));
   const broadPool = typedPool.filter(c => c.broad);
@@ -995,8 +1345,15 @@ async function trackInstagramClick(env, site) {
 }
 
 // ── Submit a score ────────────────────────────────────────────────────────────
+// Subject games (History / Geography) each have their own daily board. A post without
+// a valid mode (a client from before subject games) goes to the legacy combined board.
+const SCORE_MODES = ['History', 'Geography'];
+function scoreBoardKey(site, date, mode) {
+  return siteKey(site, SCORE_MODES.includes(mode) ? `scores:${mode}:${date}` : `scores:${date}`);
+}
+
 async function submitScore(env, site, body) {
-  const { date, name, cats, results } = body;
+  const { date, name, cats, results, mode } = body;
   if (!date || !name || !Array.isArray(results) || results.length === 0 || results.length > 20) {
     return json({ error: 'Missing or invalid fields' }, 400);
   }
@@ -1005,9 +1362,9 @@ async function submitScore(env, site, body) {
   const score = results.filter(Boolean).length;
 
   const id = crypto.randomUUID().slice(0, 8);
-  const entry = { id, name: name.slice(0, 32), score, cats, results, ts: Date.now() };
+  const entry = { id, name: name.slice(0, 32), score, total: results.length, cats, results, ts: Date.now() };
 
-  const boardKey = siteKey(site, `scores:${date}`);
+  const boardKey = scoreBoardKey(site, date, mode);
   const existing = (await env.TRIVIA_KV.get(boardKey, 'json')) || [];
   existing.push(entry);
   // Keep top 100 by score
@@ -1021,11 +1378,11 @@ async function submitScore(env, site, body) {
 // ── About page strings (index must match frontend ABOUT_STRINGS) ─────────────
 const ABOUT_STRINGS = [
   "A free daily game from Okapia Games",                                                          // 0
-  "Every day, everyone answers the same ten questions, drawn from Wikipedia.",                     // 1
+  "Every day, pick History or Geography — five questions each, the same for everyone, drawn from Wikipedia.", // 1
   "History and geography aren't separate subjects. They're one story. A river shapes a civilization. A war redraws a border. A voyage changes the world. Every question is another thread.", // 2
   "Every question links to its Wikipedia source so you can verify it, explore further, and keep following your curiosity.", // 3
   "HOW IT WORKS",                                                                                 // 4
-  "Each day at midnight UTC, ten questions are generated from Wikipedia across History and Geography. Every player gets the same questions — so scores are comparable and you can challenge friends fairly.", // 5
+  "Each day at midnight UTC, five History and five Geography questions are generated from Wikipedia. Play one subject or both — every player gets the same questions, so scores are comparable and you can challenge friends fairly.", // 5
   "Your personal progress is stored on your device only. Nothing is sent to our servers unless you choose to post your score to the daily leaderboard.", // 6
   "OKAPIA GAMES",                                                                                 // 7
   "Okapia Games is an independent games company based in Bengaluru, India. We make board games and digital games that reward curiosity.", // 8
@@ -1047,7 +1404,7 @@ const ABOUT_STRINGS = [
 ];
 
 async function getAboutTranslations(env) {
-  const cacheKey = 'about_translations:v1';
+  const cacheKey = 'about_translations:v2'; // v2: subject-game copy (strings 1 and 5)
   const cached = await env.TRIVIA_KV.get(cacheKey, 'json');
   if (cached) return cached;
 
@@ -1075,9 +1432,9 @@ async function getAboutTranslations(env) {
 }
 
 // ── Get leaderboard ───────────────────────────────────────────────────────────
-async function getLeaderboard(env, site, date) {
-  const scores = (await env.TRIVIA_KV.get(siteKey(site, `scores:${date}`), 'json')) || [];
-  return json({ date, scores: scores.slice(0, 20) });
+async function getLeaderboard(env, site, date, mode) {
+  const scores = (await env.TRIVIA_KV.get(scoreBoardKey(site, date, mode), 'json')) || [];
+  return json({ date, mode: SCORE_MODES.includes(mode) ? mode : null, scores: scores.slice(0, 20) });
 }
 
 // ── Edge cache helper ─────────────────────────────────────────────────────────
@@ -1223,12 +1580,12 @@ export default {
       });
     }
 
-    // GET /api/leaderboard?date=YYYY-MM-DD — edge-cached 60 s
+    // GET /api/leaderboard?date=YYYY-MM-DD&mode=History|Geography — edge-cached 60 s (per URL, so per mode)
     if (path === '/api/leaderboard' && request.method === 'GET') {
       return edgeCached(request, ctx, 60, async () => {
         const site = siteOf(request);
         const date = url.searchParams.get('date') || dateForSite(site);
-        return getLeaderboard(env, site, date);
+        return getLeaderboard(env, site, date, url.searchParams.get('mode'));
       });
     }
 
