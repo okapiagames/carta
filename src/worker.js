@@ -1441,9 +1441,32 @@ async function getDailyQuestions(env, site) {
   await env.TRIVIA_KV.put(lockKey, '1', { expirationTtl: 240 });
 
   try {
+    const justStored = await env.TRIVIA_KV.get(cacheKey, 'json'); // finished while we took the lock
+    if (justStored) return justStored;
     // Source articles (Wikipedia category pool) and batch-generate all 10 questions in one Haiku call
-    const { questions: valid, thread } = await generateDailyBatch(env, date, site);
-    return await storeDailyPayload(env, site, date, valid, thread);
+    // If the day started before its ahead-of-time set finished, reuse the articles
+    // already sourced for it (empty slots get a CATEGORY_POOL article) rather than
+    // starting over — still exactly one set for the date.
+    const pendKey = siteKey(site, `pending:${date}`);
+    const pend = await env.TRIVIA_KV.get(pendKey, 'json');
+    let prepared = null;
+    if (pend?.articles?.some(Boolean)) {
+      const usedTopics = await getUsedTopics(env, site);
+      const taken = new Set(pend.articles.filter(Boolean).map(a => a.title.toLowerCase()));
+      prepared = [];
+      for (let i = 0; i < TOPIC_SLOTS.length; i++) {
+        let a = pend.articles[i];
+        if (!a) {
+          a = await pickArticleForSlot(env, TOPIC_SLOTS[i].label, usedTopics, taken, TOPIC_SLOTS[i].difficulty === 'accessible', SITE_REGIONS[site]);
+          taken.add(a.title.toLowerCase());
+        }
+        prepared.push(a);
+      }
+    }
+    const { questions: valid, thread } = await generateDailyBatch(env, date, site, prepared);
+    const payload = await storeDailyPayload(env, site, date, valid, thread);
+    if (pend) await env.TRIVIA_KV.delete(pendKey);
+    return payload;
   } finally {
     // Always release the lock so a failure doesn't block all subsequent requests
     await env.TRIVIA_KV.delete(lockKey);
@@ -1452,6 +1475,11 @@ async function getDailyQuestions(env, site) {
 
 // Translate, attach an image, and cache a finished set as questions:<date>.
 async function storeDailyPayload(env, site, date, valid, thread) {
+  // One set per edition per day: once a date's set exists it is never replaced, so
+  // every player that day gets the same questions.
+  const cacheKey = siteKey(site, `questions:${date}`);
+  const existing = await env.TRIVIA_KV.get(cacheKey, 'json');
+  if (existing) return existing;
   // Translate to all supported languages in parallel
   const translations = await translateQuestions(valid, env.GOOGLE_TRANSLATE_KEY);
 
@@ -1469,7 +1497,7 @@ async function storeDailyPayload(env, site, date, valid, thread) {
   const midnight = new Date(date);
   midnight.setUTCDate(midnight.getUTCDate() + 1);
   const ttl = Math.max(3600, Math.floor((midnight.getTime() - Date.now()) / 1000) + 7200);
-  await env.TRIVIA_KV.put(siteKey(site, `questions:${date}`), JSON.stringify(payload), { expirationTtl: ttl });
+  await env.TRIVIA_KV.put(cacheKey, JSON.stringify(payload), { expirationTtl: ttl });
   return payload;
 }
 
@@ -1522,12 +1550,21 @@ async function prepareAhead(env, site) {
   }
 
   if (pend.genAttempts >= PREP_MAX_GEN_ATTEMPTS) return `${date} gave up after ${pend.genAttempts} generation runs (on-demand path will cover it)`;
-  pend.genAttempts++;
-  await env.TRIVIA_KV.put(pendKey, JSON.stringify(pend), { expirationTtl: 3 * 86400 }); // count it even if we crash
-  const { questions, thread } = await generateDailyBatch(env, date, site, pend.articles);
-  await storeDailyPayload(env, site, date, questions, thread);
-  await env.TRIVIA_KV.delete(pendKey);
-  return `${date} generated`;
+  // Same lock as getDailyQuestions, so the on-demand path can't generate a second
+  // set for this date while this one is in flight (e.g. right at the day rollover).
+  const lockKey = siteKey(site, `lock:${date}`);
+  if (await env.TRIVIA_KV.get(lockKey)) return `${date} generation already in progress`;
+  await env.TRIVIA_KV.put(lockKey, '1', { expirationTtl: 240 });
+  try {
+    pend.genAttempts++;
+    await env.TRIVIA_KV.put(pendKey, JSON.stringify(pend), { expirationTtl: 3 * 86400 }); // count it even if we crash
+    const { questions, thread } = await generateDailyBatch(env, date, site, pend.articles);
+    await storeDailyPayload(env, site, date, questions, thread);
+    await env.TRIVIA_KV.delete(pendKey);
+    return `${date} generated`;
+  } finally {
+    await env.TRIVIA_KV.delete(lockKey);
+  }
 }
 
 // One unit of work per cron invocation (every 15 min), so a run never carries more
