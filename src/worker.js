@@ -444,7 +444,7 @@ const EXAMPLE_QUESTIONS = [
 export {
   PERSONA, HISTORY_RULES, GEOGRAPHY_RULES, QUESTION_CRAFT_RULES, ANSWER_OPTION_RULES,
   EXPLANATION_RULES, ACCURACY_RULES, CONTENT_TONE_RULES, ACCESSIBLE_DIFFICULTY,
-  CHALLENGING_DIFFICULTY, TOPIC_SLOTS, CATEGORY_POOL, pickGeoWalkArticle, pickHistoryWalkArticle, pickArticlesForSlots, resetWalkBudget,
+  CHALLENGING_DIFFICULTY, TOPIC_SLOTS, CATEGORY_POOL, pickGeoWalkArticle, pickHistoryWalkArticle, pickArticlesForSlots, resetWalkBudget, generateDailyBatch,
 };
 
 // The India edition's "day" rolls over at IST midnight, not UTC midnight — IST is
@@ -824,13 +824,15 @@ const introHead = text => text.replace(/\([^()]*\)/g, '').replace(/\([^()]*\)/g,
 // Wikipedia fetches the walks have made for this day's batch (reset once per
 // generateDailyBatch, so a retry doesn't get a fresh allowance). Workers cap
 // subrequests per invocation (50 on the free plan) and a batch also needs Anthropic
-// plus ~1-3 fetches per CATEGORY_POOL fallback, so the walks get at most 28 —
+// plus ~1-3 fetches per CATEGORY_POOL fallback, so the walks get at most 18 —
 // enforced at the fetch itself, since 10 slots walk concurrently. Past it, the walk
 // returns null and the slot falls back to CATEGORY_POOL. Measured Nov 2026 with a
 // cold KV: a full 10-slot batch made 32-40 fetches in total.
-const WALK_FETCH_BUDGET = 28;
+const WALKS_ENABLED = false;
+const WALK_FETCH_BUDGET = 18;
 let walkFetches = 0;
 function resetWalkBudget() { walkFetches = 0; }
+function exhaustWalkBudget() { walkFetches = WALK_FETCH_BUDGET; }
 
 // ── Carta.In: the same walks, over the subcontinent ─────────────────────────
 // Picking a *country* uniformly would give India 1/7 of an India-branded edition, so
@@ -1049,7 +1051,10 @@ async function pickArticleForSlot(env, type, usedTopics, usedInBatch, preferBroa
   // Global geography walks Wikipedia's Geography contents page; CATEGORY_POOL below
   // is the fallback if the walk can't land an article (rate-limited, empty hub, …).
   // Carta.In (allowedRegions = South Asia only) runs the same walks over its own units.
-  const walkSite = !allowedRegions ? 'global'
+  // Walks are OFF (29 Nov 2026): with KV ops counted, one walked batch is ~90
+  // subrequests against the free plan's 50 per invocation, which took both editions
+  // down on 28 Nov. They come back once sourcing is split across cron invocations.
+  const walkSite = !WALKS_ENABLED ? null : !allowedRegions ? 'global'
     : (allowedRegions.length === 1 && allowedRegions[0] === 'South Asia') ? 'in' : null;
   if (walkFetches >= WALK_FETCH_BUDGET && walkSite) console.warn(`pickArticleForSlot: walk fetch budget (${WALK_FETCH_BUDGET}) spent, using CATEGORY_POOL`);
   if (type === 'Geography' && walkSite && walkFetches < WALK_FETCH_BUDGET) {
@@ -1230,21 +1235,47 @@ async function generateDailyBatch(env, date, site) {
   const allowedRegions = SITE_REGIONS[site];
   resetWalkBudget();
 
+  // Subrequest economy (Workers free plan: 50 per invocation, and this invocation
+  // also translates (~5) and fetches an image (≤8) afterwards). Articles are sourced
+  // ONCE; a retry re-asks Anthropic about the same articles and keeps every valid
+  // question from earlier attempts (matched to its slot by wiki_topic), so a retry
+  // costs 1 subrequest instead of re-walking Wikipedia (~35). Re-sourcing the whole
+  // batch on every retry is what took both editions down on 28 Nov 2026. Only a slot
+  // that keeps failing gets a new article — from CATEGORY_POOL, ~2 fetches.
   let lastError;
-  const MAX_ATTEMPTS = 15;
+  const MAX_ATTEMPTS = 6;
+  let articles = null;
+  const bySlot = new Array(TOPIC_SLOTS.length).fill(null);
+  const failsBySlot = new Array(TOPIC_SLOTS.length).fill(0);
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
     try {
-      const articles = await pickArticlesForSlots(env, usedTopics, allowedRegions);
+      if (!articles) articles = await pickArticlesForSlots(env, usedTopics, allowedRegions);
       const prompt = buildBatchPrompt(articles, thread);
       const questions = await callHaikuBatch(prompt, env.ANTHROPIC_API_KEY);
       const valid = questions.filter(isValidQuestion).filter(q => !hasAnswerLeak(q)).filter(q => !hasNumericOnlyOptions(q));
 
-      if (valid.length < TOPIC_SLOTS.length) {
-        console.warn(`generateDailyBatch: attempt ${attempt + 1}/${MAX_ATTEMPTS} only produced ${valid.length}/${TOPIC_SLOTS.length} valid questions, retrying`);
-        throw new Error(`Only ${valid.length}/${TOPIC_SLOTS.length} questions passed validation`);
+      const slotOfTitle = new Map(articles.map((a, i) => [a.title.toLowerCase(), i]));
+      for (const q of valid) {
+        let i = slotOfTitle.get(q.wiki_topic.toLowerCase());
+        if (i === undefined && questions.length === articles.length) i = questions.indexOf(q); // title drifted; trust order
+        if (i !== undefined && !bySlot[i]) bySlot[i] = q;
+      }
+      const missing = bySlot.map((q, i) => q ? -1 : i).filter(i => i >= 0);
+      if (missing.length) {
+        console.warn(`generateDailyBatch[${site}]: attempt ${attempt + 1}/${MAX_ATTEMPTS} still missing slots ${missing.join(',')}, retrying`);
+        // A slot that has failed twice on the same article: swap in a CATEGORY_POOL one.
+        exhaustWalkBudget();
+        const taken = new Set(articles.map(a => a.title.toLowerCase()));
+        for (const i of missing) {
+          if (++failsBySlot[i] < 2) continue;
+          failsBySlot[i] = 0;
+          articles[i] = await pickArticleForSlot(env, TOPIC_SLOTS[i].label, usedTopics, taken, TOPIC_SLOTS[i].difficulty === 'accessible', allowedRegions);
+          taken.add(articles[i].title.toLowerCase());
+        }
+        throw new Error(`Only ${TOPIC_SLOTS.length - missing.length}/${TOPIC_SLOTS.length} slots have a valid question`);
       }
 
-      const shipped = valid.slice(0, TOPIC_SLOTS.length);
+      const shipped = bySlot;
       await saveUsedTopics(env, site, shipped.map(q => q.wiki_topic));
       return { questions: shipped, thread };
     } catch (e) {
