@@ -8,7 +8,7 @@ A free daily trivia game by [Okapia Games](https://okapiagames.com). Pick a subj
 
 ## How it works
 
-- Ten questions (five History, five Geography) are generated each day at midnight UTC via the Anthropic API (Claude), grounded in Wikipedia
+- Ten questions (five History, five Geography) are generated a day ahead (a background job builds tomorrow's set in small steps every 15 minutes) via the Anthropic API (Claude), grounded in Wikipedia
 - Players choose a subject and answer that subject's five; each subject has its own leaderboard, and playing either keeps your streak
 - Articles are found by a random daily walk through Wikipedia's geography index, picking a country uniformly first so no region dominates; History walks a random era of that country's history
 - [Carta.In](https://cartain.okapiagames.com) runs the same walks over the subcontinent, one step finer: each Indian state/UT counts once and each neighbouring country by its number of provinces/divisions

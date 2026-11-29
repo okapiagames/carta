@@ -71,4 +71,20 @@ for s in json.load(sys.stdin):
 " 2>/dev/null
 
 echo
+echo "=== Ahead-of-time generation (tomorrow's sets, built by the 15-min cron) ==="
+# wrangler prints its 404 banner to stdout, so only echo output on success
+kvget() { local out; out=$(npx wrangler kv key get "$1" --namespace-id="$KV_NAMESPACE_ID" --remote 2>/dev/null) && echo "$out"; }
+GLOBAL_NEXT=$(date -u -d tomorrow +%Y-%m-%d)
+IN_NEXT=$(date -u -d "+1 day 330 minutes" +%Y-%m-%d)
+for pair in "global::$GLOBAL_NEXT" "in:in:$IN_NEXT"; do
+  name=${pair%%:*}; rest=${pair#*:}; prefix=${rest%%:*}; date=${rest#*:}
+  if kvget "${prefix}questions:$date" | grep -q '"questions"'; then state="READY"
+  else state="pending: $(kvget "${prefix}pending:$date" | python3 -c "import json,sys; d=json.load(sys.stdin); print(sum(1 for a in d['articles'] if a), '/10 sourced, gen attempts', d['genAttempts'])" 2>/dev/null || echo 'not started')"; fi
+  echo "  $name $date: $state"
+  for k in "${prefix}prep_failed:$date" "${prefix}scheduled_gen_failed:$TODAY"; do
+    v=$(kvget "$k"); [ -n "$v" ] && echo "    ⚠ $k: $v"
+  done
+done
+
+echo
 echo "=== End of health check ==="

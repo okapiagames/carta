@@ -26,13 +26,13 @@ bucket_name = "carta-postcards"
 [vars]
 ENVIRONMENT = "production"
 
-# Fires four times a day to pre-generate and cache both editions' daily
-# questions, so the first real visitor never waits on generation:
-#   0 0 / 15 0   — global edition's UTC midnight, + a 15-min-later retry
-#   30 18 / 45 18 — India edition's IST midnight (IST = UTC+5:30, so IST
-#                   00:00 is UTC 18:30 the previous day), + retry
-# Every firing attempts both sites regardless of which schedule triggered it —
-# getDailyQuestions is cache-first, so a firing for a site whose day hasn't
-# rolled over yet is a free no-op.
+# Every 15 minutes, one unit of work per firing (runScheduled in worker.js):
+#   - if either edition's TODAY set is missing, generate it (outage recovery);
+#   - otherwise advance an edition's TOMORROW set (alternating editions): source 1
+#     article slots via the Wikipedia walks, or — once all 10 are sourced — make
+#     the Anthropic call and store questions:<tomorrow>.
+# Small steps keep each firing under the free plan's 50 subrequests; a full set
+# takes ~22 firings across both editions (~5.5h), leaving the rest of the day for retries. The global day
+# rolls at 00:00 UTC, the India edition's at 18:30 UTC (IST midnight).
 [triggers]
-crons = ["0 0 * * *", "15 0 * * *", "30 18 * * *", "45 18 * * *"]
+crons = ["*/15 * * * *"]

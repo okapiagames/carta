@@ -444,7 +444,7 @@ const EXAMPLE_QUESTIONS = [
 export {
   PERSONA, HISTORY_RULES, GEOGRAPHY_RULES, QUESTION_CRAFT_RULES, ANSWER_OPTION_RULES,
   EXPLANATION_RULES, ACCURACY_RULES, CONTENT_TONE_RULES, ACCESSIBLE_DIFFICULTY,
-  CHALLENGING_DIFFICULTY, TOPIC_SLOTS, CATEGORY_POOL, pickGeoWalkArticle, pickHistoryWalkArticle, pickArticlesForSlots, resetWalkBudget, generateDailyBatch,
+  CHALLENGING_DIFFICULTY, TOPIC_SLOTS, CATEGORY_POOL, pickGeoWalkArticle, pickHistoryWalkArticle, pickArticlesForSlots, resetWalkBudget, generateDailyBatch, prepareAhead, runScheduled, nextDateForSite,
 };
 
 // The India edition's "day" rolls over at IST midnight, not UTC midnight — IST is
@@ -828,7 +828,6 @@ const introHead = text => text.replace(/\([^()]*\)/g, '').replace(/\([^()]*\)/g,
 // enforced at the fetch itself, since 10 slots walk concurrently. Past it, the walk
 // returns null and the slot falls back to CATEGORY_POOL. Measured Nov 2026 with a
 // cold KV: a full 10-slot batch made 32-40 fetches in total.
-const WALKS_ENABLED = false;
 const WALK_FETCH_BUDGET = 18;
 let walkFetches = 0;
 function resetWalkBudget() { walkFetches = 0; }
@@ -1047,14 +1046,15 @@ async function pickHistoryWalkArticle(env, usedTopics, usedInBatch, accessible, 
 // accessible slots) rather than its full depth (used for challenging slots, unchanged).
 // allowedRegions (array or null) restricts both the category pool AND the random-article
 // fallback to those regions — null preserves the original unrestricted global behavior.
-async function pickArticleForSlot(env, type, usedTopics, usedInBatch, preferBroad = false, allowedRegions = null) {
+async function pickArticleForSlot(env, type, usedTopics, usedInBatch, preferBroad = false, allowedRegions = null, walk = false) {
   // Global geography walks Wikipedia's Geography contents page; CATEGORY_POOL below
   // is the fallback if the walk can't land an article (rate-limited, empty hub, …).
   // Carta.In (allowedRegions = South Asia only) runs the same walks over its own units.
-  // Walks are OFF (29 Nov 2026): with KV ops counted, one walked batch is ~90
-  // subrequests against the free plan's 50 per invocation, which took both editions
-  // down on 28 Nov. They come back once sourcing is split across cron invocations.
-  const walkSite = !WALKS_ENABLED ? null : !allowedRegions ? 'global'
+  // Walks run only when asked (walk = true): from prepareAhead, which sources a couple
+  // of slots per cron invocation. A whole walked batch in one invocation is ~90
+  // subrequests against the free plan's 50 — that took both editions down on 28 Nov
+  // 2026 — so on-demand generation (pickArticlesForSlots) never walks.
+  const walkSite = !walk ? null : !allowedRegions ? 'global'
     : (allowedRegions.length === 1 && allowedRegions[0] === 'South Asia') ? 'in' : null;
   if (walkFetches >= WALK_FETCH_BUDGET && walkSite) console.warn(`pickArticleForSlot: walk fetch budget (${WALK_FETCH_BUDGET}) spent, using CATEGORY_POOL`);
   if (type === 'Geography' && walkSite && walkFetches < WALK_FETCH_BUDGET) {
@@ -1229,7 +1229,7 @@ async function pickArticlesForSlots(env, usedTopics, allowedRegions) {
   return articles;
 }
 
-async function generateDailyBatch(env, date, site) {
+async function generateDailyBatch(env, date, site, preparedArticles = null) {
   const thread = pickDailyThread(date);
   const usedTopics = await getUsedTopics(env, site);
   const allowedRegions = SITE_REGIONS[site];
@@ -1244,7 +1244,7 @@ async function generateDailyBatch(env, date, site) {
   // that keeps failing gets a new article — from CATEGORY_POOL, ~2 fetches.
   let lastError;
   const MAX_ATTEMPTS = 6;
-  let articles = null;
+  let articles = preparedArticles ? [...preparedArticles] : null;
   const bySlot = new Array(TOPIC_SLOTS.length).fill(null);
   const failsBySlot = new Array(TOPIC_SLOTS.length).fill(0);
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
@@ -1443,29 +1443,115 @@ async function getDailyQuestions(env, site) {
   try {
     // Source articles (Wikipedia category pool) and batch-generate all 10 questions in one Haiku call
     const { questions: valid, thread } = await generateDailyBatch(env, date, site);
-
-    // Translate to all supported languages in parallel
-    const translations = await translateQuestions(valid, env.GOOGLE_TRANSLATE_KEY);
-
-    // Try to fetch a CC-licensed image — pick randomly from all questions, try up to 4
-    let dailyImage = null;
-    const candidates = [...valid].sort(() => Math.random() - 0.5).slice(0, 4);
-    for (const q of candidates) {
-      dailyImage = await fetchWikiImage(q.wiki_topic);
-      if (dailyImage) break;
-    }
-
-    const payload = { date, questions: valid, translations, dailyImage, thread, generatedAt: new Date().toISOString() };
-    // Cache until midnight UTC + 2h buffer
-    const now = Date.now();
-    const midnight = new Date(date);
-    midnight.setUTCDate(midnight.getUTCDate() + 1);
-    const ttl = Math.floor((midnight.getTime() - now) / 1000) + 7200;
-    await env.TRIVIA_KV.put(cacheKey, JSON.stringify(payload), { expirationTtl: ttl });
-    return payload;
+    return await storeDailyPayload(env, site, date, valid, thread);
   } finally {
     // Always release the lock so a failure doesn't block all subsequent requests
     await env.TRIVIA_KV.delete(lockKey);
+  }
+}
+
+// Translate, attach an image, and cache a finished set as questions:<date>.
+async function storeDailyPayload(env, site, date, valid, thread) {
+  // Translate to all supported languages in parallel
+  const translations = await translateQuestions(valid, env.GOOGLE_TRANSLATE_KEY);
+
+  // Try to fetch a CC-licensed image — pick randomly from all questions, try up to 4
+  let dailyImage = null;
+  const candidates = [...valid].sort(() => Math.random() - 0.5).slice(0, 4);
+  for (const q of candidates) {
+    dailyImage = await fetchWikiImage(q.wiki_topic);
+    if (dailyImage) break;
+  }
+
+  const payload = { date, questions: valid, translations, dailyImage, thread, generatedAt: new Date().toISOString() };
+  // Cache until the end of `date` (UTC) + 2h buffer — a set prepared a day ahead
+  // simply lives ~24h longer.
+  const midnight = new Date(date);
+  midnight.setUTCDate(midnight.getUTCDate() + 1);
+  const ttl = Math.max(3600, Math.floor((midnight.getTime() - Date.now()) / 1000) + 7200);
+  await env.TRIVIA_KV.put(siteKey(site, `questions:${date}`), JSON.stringify(payload), { expirationTtl: ttl });
+  return payload;
+}
+
+// ── Ahead-of-time generation ──────────────────────────────────────────────────
+// Tomorrow's set is built during today, a small step per cron invocation, so each
+// step fits the free plan's 50 subrequests and a failure has hours to be retried
+// instead of breaking the site at midnight. State lives in KV as
+// pending:<date> = { articles: [10 × article|null], genAttempts }:
+//   1. while slots are empty: source PREP_SLOTS_PER_RUN of them with the Wikipedia
+//      walks (falling back to CATEGORY_POOL per slot), save, stop;
+//   2. once all 10 are filled: one generateDailyBatch on those articles (Anthropic +
+//      per-slot retries) → storeDailyPayload → questions:<date>; pending deleted.
+// If tomorrow's set still isn't ready when the day starts, getDailyQuestions'
+// on-demand path (CATEGORY_POOL only, no walks) covers it, as before.
+const PREP_SLOTS_PER_RUN = 1;
+const PREP_MAX_GEN_ATTEMPTS = 6;
+
+function nextDateForSite(site) {
+  const d = new Date(`${dateForSite(site)}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + 1);
+  return d.toISOString().split('T')[0];
+}
+
+async function prepareAhead(env, site) {
+  const date = nextDateForSite(site);
+  if (await env.TRIVIA_KV.get(siteKey(site, `questions:${date}`))) return `${date} ready`;
+  const pendKey = siteKey(site, `pending:${date}`);
+  const pend = (await env.TRIVIA_KV.get(pendKey, 'json')) || { articles: TOPIC_SLOTS.map(() => null), genAttempts: 0 };
+  const allowedRegions = SITE_REGIONS[site];
+
+  const empty = pend.articles.map((a, i) => a ? -1 : i).filter(i => i >= 0);
+  if (empty.length) {
+    const usedTopics = await getUsedTopics(env, site);
+    const inBatch = new Set(pend.articles.filter(Boolean).map(a => a.title.toLowerCase()));
+    resetWalkBudget();
+    const done = [];
+    for (const i of empty.slice(0, PREP_SLOTS_PER_RUN)) {
+      try {
+        const slot = TOPIC_SLOTS[i];
+        const a = await pickArticleForSlot(env, slot.label, usedTopics, inBatch, slot.difficulty === 'accessible', allowedRegions, true);
+        pend.articles[i] = { title: a.title, summary: a.summary, region: a.region, type: a.type, quality: a.quality || null, via: a.via || null };
+        inBatch.add(a.title.toLowerCase());
+        done.push(`${i}:${a.via || a.title}`);
+      } catch (e) {
+        console.warn(`prepareAhead[${site}]: slot ${i} failed: ${e.message}`);
+      }
+    }
+    await env.TRIVIA_KV.put(pendKey, JSON.stringify(pend), { expirationTtl: 3 * 86400 });
+    return `${date} sourced ${done.length}/${empty.length} empty slots: ${done.join(' | ')}`;
+  }
+
+  if (pend.genAttempts >= PREP_MAX_GEN_ATTEMPTS) return `${date} gave up after ${pend.genAttempts} generation runs (on-demand path will cover it)`;
+  pend.genAttempts++;
+  await env.TRIVIA_KV.put(pendKey, JSON.stringify(pend), { expirationTtl: 3 * 86400 }); // count it even if we crash
+  const { questions, thread } = await generateDailyBatch(env, date, site, pend.articles);
+  await storeDailyPayload(env, site, date, questions, thread);
+  await env.TRIVIA_KV.delete(pendKey);
+  return `${date} generated`;
+}
+
+// One unit of work per cron invocation (every 15 min), so a run never carries more
+// than one edition's heavy step. Today's set missing → generate it now (that's the
+// outage case). Otherwise advance tomorrow's set, alternating editions.
+async function runScheduled(env, now = Date.now()) {
+  for (const site of ['global', 'in']) {
+    const date = dateForSite(site);
+    if (await env.TRIVIA_KV.get(siteKey(site, `questions:${date}`))) continue;
+    try {
+      await getDailyQuestions(env, site);
+      console.log(`scheduled: generated today's ${site} set (${date}) on demand`);
+    } catch (err) {
+      console.error(`scheduled: failed to generate ${site} daily batch`, err);
+      await env.TRIVIA_KV.put(siteKey(site, `scheduled_gen_failed:${date}`), String(err.message || err), { expirationTtl: 48 * 3600 });
+    }
+    return;
+  }
+  const site = Math.floor(now / (15 * 60000)) % 2 ? 'in' : 'global';
+  try {
+    console.log(`scheduled: prepareAhead[${site}] ${await prepareAhead(env, site)}`);
+  } catch (err) {
+    console.error(`scheduled: prepareAhead[${site}] failed`, err);
+    await env.TRIVIA_KV.put(siteKey(site, `prep_failed:${nextDateForSite(site)}`), String(err.message || err), { expirationTtl: 48 * 3600 });
   }
 }
 
@@ -1805,19 +1891,7 @@ export default {
   // failure the error is persisted to KV (not just console.error'd into a tail session
   // nobody's watching) so a bad run is actually visible after the fact.
   async scheduled(event, env, ctx) {
-    const attempt = async (site) => {
-      try {
-        await getDailyQuestions(env, site);
-      } catch (err) {
-        console.error(`scheduled: failed to pre-generate ${site} daily batch`, err);
-        await env.TRIVIA_KV.put(
-          siteKey(site, `scheduled_gen_failed:${dateForSite(site)}`),
-          String(err.message || err),
-          { expirationTtl: 48 * 3600 }
-        );
-      }
-    };
-    ctx.waitUntil(Promise.all([attempt('in'), attempt('global')]));
+    ctx.waitUntil(runScheduled(env, event.scheduledTime));
   },
 };
 

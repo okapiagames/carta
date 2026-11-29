@@ -131,7 +131,7 @@ Questions are generated on first request and cached for the rest of the day.
 
 ### How daily questions work
 
-- On the first request after midnight UTC, the Worker calls Anthropic to generate 10 questions
+- A cron every 15 minutes builds tomorrow's set in small steps (source one article per run, then one Anthropic call for all 10) — see `prepareAhead` in worker.js; if a day's set is missing, the next cron run or the first request generates it on demand
 - All 10 are generated in parallel (staggered 120ms to avoid rate limits)
 - Cached in KV with TTL = seconds until next midnight + 2h buffer
 - Every player gets the **same set** — enabling fair score comparison
